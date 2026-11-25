@@ -115,11 +115,23 @@ const BUILTIN = {
 // (state.engines, lui, liste les modèles chargés et repart vide à chaque démarrage : y ranger les
 // fiches les effaçait, et un fork compilé tournait ensuite hors de la bulle, faute de fiche.)
 const addedSheets = () => getState().addedEngines ?? {};
+
+// Correctifs de Harn pour une fiche ajoutée, au seul commit pour lequel ils ont été écrits
+// (src/assets/<fiche>/) : une PR qui avance s'en passe tant qu'on ne les a pas refaits.
+// SenseNova Loop (PR #32588) : le routage mHC passe par les ops fusionnées hc_pre / hc_comb /
+// hc_post (Sinkhorn à deux flux ajoutée au noyau CUDA) au lieu de ~90 petites ops par passe, sur
+// les 48 passes de la boucle. RTX 3090, Q4_K_M, sans spéculation : 44 → 69 tok/s ; greedy identique
+// en code (200/200), logprobs à 4e-3 près en médiane. LLAMA_SENSENOVA_COMPOSITE=1 rend l'ancien graphe.
+export const ADDED_PATCHES = {
+  'llama-pr-32588': { ref: '0ba8e4adf9c35bef1b9ff521cb79bb4249b5898f', patches: ['0001-sensenova-loop-fused-hc.patch'] },
+};
+const patchesFor = (sheet) => (ADDED_PATCHES[sheet.id]?.ref === sheet.ref ? { patches: ADDED_PATCHES[sheet.id].patches } : {});
+
 export function engineSheet(id, hardware = getState().hardware) {
   if (!id) return BUILTIN.llama;
   if (BUILTIN[id]) return BUILTIN[id];
   const added = addedSheets()[id];
-  if (added) return { ...added, source: 'build', cudaArch: cudaArchOf(hardware), eligible: buildable };
+  if (added) return { ...added, ...patchesFor(added), source: 'build', cudaArch: cudaArchOf(hardware), eligible: buildable };
   // Un moteur hors de la liste intégrée dont la fiche manque (accord perdu) : code non relu, donc
   // isolé, et jamais proposé de lui-même. Un nouvel accord le remet au registre.
   return { id, label: id, source: 'build', isolated: true, orphan: true, onlyArchs: [], eligible: () => false };
@@ -215,12 +227,15 @@ export async function ensureEngine(candidate, { hardware = getState().hardware, 
 }
 
 // Une compilation ratée n'est retentée que si les outils ont changé (paquet ajouté).
+// Monte quand la façon de compiler change (options cmake…) : les échecs notés avant sont réessayés.
+// 2 : sans l'interface web préconstruite (llamAmpere v0.5 échouait sur son téléchargement).
+export const BUILD_RECIPE = 2;
 export function failedBuild(id, hardware = getState().hardware) {
   const failure = getState().buildFailures?.[id];
-  return Boolean(failure) && JSON.stringify(failure.tools) === JSON.stringify(hardware?.buildTools);
+  return Boolean(failure) && (failure.recipe ?? 1) === BUILD_RECIPE && JSON.stringify(failure.tools) === JSON.stringify(hardware?.buildTools);
 }
 export function recordBuildFailure(id, error, hardware = getState().hardware) {
-  update((s) => { s.buildFailures = { ...s.buildFailures, [id]: { error: error.message.slice(0, 300), at: new Date().toISOString(), tools: hardware?.buildTools } }; });
+  update((s) => { s.buildFailures = { ...s.buildFailures, [id]: { error: error.message.slice(0, 300), at: new Date().toISOString(), tools: hardware?.buildTools, recipe: BUILD_RECIPE } }; });
 }
 
 // Les autres moteurs à mesurer au banc pour ce modèle, et les réglages à essayer sur chacun.
@@ -260,12 +275,23 @@ const cardOf = async (id) => {
 };
 const baseModelOf = (text) => text.match(/^base_model:\s*(?:-\s*)?([\w.-]+\/[\w.-]+)\s*$/m)?.[1] ?? null;
 
-// Les dépôts GitHub cités par la fiche d'un modèle (et celle de son modèle de base, souvent la
-// seule à parler du moteur), dans l'ordre où ils apparaissent.
-async function citedRepos(repo) {
+// La fiche d'un modèle et celle de son modèle de base (souvent la seule à parler du moteur).
+async function cardsOf(repo) {
   const text = await cardOf(repo);
   const base = baseModelOf(text);
-  return cardRepos(`${text}\n${base && base !== repo ? await cardOf(base) : ''}`);
+  return `${text}\n${base && base !== repo ? await cardOf(base) : ''}`;
+}
+
+// Un fork de llama.cpp, direct ou de second rang (OpenSenseNova/llama.cpp, fork de blueswhen/llama.cpp) :
+// GitHub donne le parent et la source, la racine de la chaîne.
+export const isLlamaFork = (info) => [info?.parent?.full_name, info?.source?.full_name].includes(BUILTIN.llama.repo);
+
+// Les commits d'un dépôt que la fiche cite par leur lien (…/tree/<sha>, …/commit/<sha>) : la version
+// avec laquelle le GGUF a été produit (SenseNova Loop : « Build OpenSenseNova/llama.cpp/tree/24ea7bb… »).
+export function pinnedCommits(text, full) {
+  const escaped = full.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(`github\\.com/${escaped}/(?:tree|commit)/([0-9a-f]{40})\\b`, 'gi');
+  return [...new Set([...text.matchAll(pattern)].map((m) => m[1].toLowerCase()))];
 }
 
 // Une fiche lisible par un LLM : sans les images ni le balisage HTML (les icônes en data: URI
@@ -297,7 +323,7 @@ export async function readModelCard(repo) {
   const cited = cardRepos(`${text}\n${baseText}`).slice(0, 8);
   const github = await Promise.all(cited.map(async (full) => {
     const info = await gh(`/repos/${full}`).catch(() => null);
-    return { repo: full, exists: Boolean(info), llamaCppFork: info?.parent?.full_name === BUILTIN.llama.repo, description: info?.description ?? null, pushedAt: info?.pushed_at ?? null };
+    return { repo: full, exists: Boolean(info), llamaCppFork: isLlamaFork(info), pinnedCommits: pinnedCommits(`${text}\n${baseText}`, full), description: info?.description ?? null, pushedAt: info?.pushed_at ?? null };
   }));
   return { repo, card: readableCard(text), baseModel: base, baseCard: baseText ? readableCard(baseText) : null, github };
 }
@@ -306,26 +332,30 @@ export function cardRepos(text) {
   return [...new Set(found)].filter((full) => full.toLowerCase() !== BUILTIN.llama.repo);
 }
 
-// Un fork de llama.cpp cité par la fiche, dont la branche par défaut connaît l'architecture.
+// Un fork de llama.cpp cité par la fiche qui connaît l'architecture : au commit que la fiche cite
+// s'il y en a un, sinon à la tête de sa branche par défaut.
 async function forkFromCard(arch, repo, exclude) {
-  for (const full of (await citedRepos(repo)).slice(0, 8)) {
+  const text = await cardsOf(repo);
+  for (const full of cardRepos(text).slice(0, 8)) {
     const info = await gh(`/repos/${full}`).catch(() => null);
-    if (!info || info.parent?.full_name !== BUILTIN.llama.repo) continue;
-    const head = await gh(`/repos/${full}/commits/${info.default_branch}`).catch(() => null);
-    if (!head?.sha) continue;
+    if (!isLlamaFork(info)) continue;
     const id = `fork-${full.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
     if (exclude.includes(id)) continue;
-    const archs = await rawArchs(full, head.sha).catch(() => []);
-    if (!archs.includes(arch)) continue;
-    return {
-      kind: 'fork',
-      label: `llama.cpp ${info.owner.login}`,
-      sheet: {
-        id, label: `llama.cpp ${info.owner.login}`, repo: full, ref: head.sha,
-        url: info.html_url, title: head.commit?.message?.split('\n')[0]?.slice(0, 160) ?? full, author: info.owner.login, state: 'fork',
-        citedBy: repo, onlyArchs: [arch], foundAt: new Date().toISOString(),
-      },
-    };
+    for (const ref of [...pinnedCommits(text, full), info.default_branch]) {
+      const head = await gh(`/repos/${full}/commits/${ref}`).catch(() => null);
+      if (!head?.sha) continue;
+      const archs = await rawArchs(full, head.sha).catch(() => []);
+      if (!archs.includes(arch)) continue;
+      return {
+        kind: 'fork',
+        label: `llama.cpp ${info.owner.login}`,
+        sheet: {
+          id, label: `llama.cpp ${info.owner.login}`, repo: full, ref: head.sha,
+          url: info.html_url, title: head.commit?.message?.split('\n')[0]?.slice(0, 160) ?? full, author: info.owner.login, state: 'fork',
+          citedBy: repo, ...(ref !== info.default_branch && { pinned: true }), onlyArchs: [arch], foundAt: new Date().toISOString(),
+        },
+      };
+    }
   }
   return null;
 }
@@ -450,7 +480,11 @@ async function sizeOf(target) {
   return total;
 }
 
-export async function dropUnusedEngines() {
+// Accepté depuis la veille, pour un modèle pas encore installé : la fiche reste ce délai, le temps
+// d'installer le modèle (sinon le premier redémarrage l'effaçait et le modèle restait « sans moteur »).
+const APPROVAL_GRACE_MS = 14 * 86_400_000;
+
+export async function dropUnusedEngines(now = Date.now()) {
   const state = getState();
   const installed = Object.keys(state.models ?? {}).filter((id) => state.models[id].installedAt);
   const archsInUse = new Set(installed.map((id) => modelById(id)?.profile?.arch).filter(Boolean));
@@ -463,6 +497,7 @@ export async function dropUnusedEngines() {
   let bytes = 0;
   for (const sheet of [...Object.values(addedSheets()), ...orphans]) {
     if ((sheet.onlyArchs ?? []).some((arch) => archsInUse.has(arch)) || forksInUse.has(sheet.id)) continue;
+    if (sheet.approvedAt && now - Date.parse(sheet.approvedAt) < APPROVAL_GRACE_MS) continue;
     const dir = path.join(DIRS.runtime, sheet.id);
     const archives = (await readdir(DIRS.downloads).catch(() => [])).filter((name) => name.startsWith(`${sheet.id}-`)).map((name) => path.join(DIRS.downloads, name));
     for (const target of [dir, ...archives]) { bytes += await sizeOf(target); await rm(target, { recursive: true, force: true }); }

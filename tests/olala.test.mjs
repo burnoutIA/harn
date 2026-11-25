@@ -2,7 +2,7 @@ import './helpers/home.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildEntry, cardFacts } from '../src/custom-models.mjs';
-import { cardRepos, readableCard } from '../src/engines.mjs';
+import { cardRepos, isLlamaFork, pinnedCommits, readableCard } from '../src/engines.mjs';
 import { profileFromMetadata } from '../src/gguf.mjs';
 import { assess } from '../src/planner.mjs';
 
@@ -65,6 +65,18 @@ Full guide: [docs](https://github.com/OVHai-LLM/llama.cpp/blob/main/docs/olala-s
   assert.deepEqual(cardRepos(card), ['OVHai-LLM/llama.cpp', 'someone/tool']);
 });
 
+test('SenseNova Loop : fork de second rang et commit cité par la fiche', () => {
+  const card = `Build [OpenSenseNova/llama.cpp](https://github.com/OpenSenseNova/llama.cpp/tree/24ea7bb78410e0f0f7bbb362e37c60cd9ecfc761), then run \`llama serve\`.
+See also https://github.com/OpenSenseNova/SenseNova-Loop/commit/0123456789abcdef0123456789abcdef01234567.`;
+  assert.deepEqual(pinnedCommits(card, 'OpenSenseNova/llama.cpp'), ['24ea7bb78410e0f0f7bbb362e37c60cd9ecfc761']);
+  assert.deepEqual(pinnedCommits(card, 'OpenSenseNova/llama'), []);
+  // OpenSenseNova/llama.cpp a pour parent blueswhen/llama.cpp, lui-même fork de llama.cpp.
+  assert.ok(isLlamaFork({ parent: { full_name: 'blueswhen/llama.cpp' }, source: { full_name: 'ggml-org/llama.cpp' } }));
+  assert.ok(isLlamaFork({ parent: { full_name: 'ggml-org/llama.cpp' } }));
+  assert.ok(!isLlamaFork({ parent: { full_name: 'vllm-project/vllm' }, source: { full_name: 'vllm-project/vllm' } }));
+  assert.ok(!isLlamaFork(null));
+});
+
 test('Olala : niveaux de raisonnement et échantillonnage de sa fiche', async () => {
   const { shapeRequest } = await import('../src/gateway.mjs');
   const entry = buildEntry({ repo: 'OVHaiLLM/Olala-v1.0-mini-7A1B-GGUF', quant: { quant: 'Q8_0', bytes: 1, files: [] }, profile: profileFromMetadata({ meta }), card, sampling: { temperature: 0.8, top_p: 0.9, top_k: 40 } });
@@ -103,4 +115,36 @@ test('moteurs ajoutés : registre à part, survivent au redémarrage, orphelins 
   assert.deepEqual(dropped, ['fork-autre']);
   const { getState } = await import('../src/state.mjs');
   assert.deepEqual(Object.keys(getState().runtimes).sort(), [`${fork.id}-hip`, 'strata-x']);
+
+  // Accepté depuis la veille pour un modèle pas encore installé : gardé quatorze jours, puis retiré.
+  const approvedAt = '2026-11-22T19:13:25.311Z';
+  update((s) => { s.addedEngines = { ...s.addedEngines, 'llama-pr-32588': { id: 'llama-pr-32588', label: 'llama.cpp PR #32588', repo: 'blueswhen/llama.cpp', ref: 'def', onlyArchs: ['sensenova_loop'], approvedAt } }; });
+  const soon = await dropUnusedEngines(Date.parse(approvedAt) + 86_400_000);
+  assert.deepEqual(soon.dropped, []);
+  const later = await dropUnusedEngines(Date.parse(approvedAt) + 15 * 86_400_000);
+  assert.deepEqual(later.dropped, ['llama.cpp PR #32588']);
+});
+
+test('Correctifs de Harn : posés sur une fiche ajoutée seulement au commit pour lequel ils ont été écrits', async () => {
+  const { ADDED_PATCHES, engineSheet } = await import('../src/engines.mjs');
+  const { update } = await import('../src/state.mjs');
+  const { existsSync } = await import('node:fs');
+  const { ref, patches } = ADDED_PATCHES['llama-pr-32588'];
+  for (const name of patches) assert.ok(existsSync(new URL(`../src/assets/llama-pr-32588/${name}`, import.meta.url)), name);
+  const sheet = (at) => { update((s) => { s.addedEngines = { ...s.addedEngines, 'llama-pr-32588': { id: 'llama-pr-32588', label: 'llama.cpp PR #32588', repo: 'blueswhen/llama.cpp', ref: at, onlyArchs: ['sensenova_loop'] } }; }); return engineSheet('llama-pr-32588'); };
+  assert.deepEqual(sheet(ref).patches, patches);
+  // La PR a avancé : ses sources ne sont plus celles du correctif.
+  assert.equal(sheet('0123456789abcdef0123456789abcdef01234567').patches, undefined);
+});
+
+test('Échec de compilation : retenu pour les mêmes outils, réessayé quand la recette change', async () => {
+  const { BUILD_RECIPE, failedBuild, recordBuildFailure } = await import('../src/engines.mjs');
+  const { update } = await import('../src/state.mjs');
+  const hardware = { buildTools: { ok: true, nvcc: '13.4' } };
+  recordBuildFailure('llamampere', new Error('nice s’est arrêté (code 2)'), hardware);
+  assert.equal(failedBuild('llamampere', hardware), true);
+  assert.equal(failedBuild('llamampere', { buildTools: { ok: true, nvcc: '13.5' } }), false);
+  // Un échec noté avant la recette actuelle (sans numéro : la première).
+  update((s) => { s.buildFailures.llamampere = { ...s.buildFailures.llamampere, recipe: BUILD_RECIPE - 1 }; });
+  assert.equal(failedBuild('llamampere', hardware), false);
 });

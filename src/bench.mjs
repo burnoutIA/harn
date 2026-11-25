@@ -231,6 +231,9 @@ async function tuneModelInner(modelId, { startFrom = null, engine = null, onProg
       .slice(0, 3);
     const ngram = current.ngram ? { ngram: true } : {};
     for (const arm of arms) best = better(await trial('Spéculation MTP', { ...best.tuning, spec: { type: 'mtp', n: arm.n, pMin: arm.pMin, ...ngram } }), best);
+    // Sans MTP : quand vérifier un brouillon coûte cher (SenseNova Loop, 56 passes de couches par
+    // token), la tête ne paie plus. Q4_K_M sur 3090 : prose 29 tok/s avec MTP3, 42 sans.
+    if (best.tuning.spec?.type === 'mtp') best = better(await trial('Sans spéculation MTP', { ...best.tuning, spec: ngram.ngram ? { type: 'ngram' } : { type: 'none' } }), best);
   }
 
   // Brouillon n-gramme (DFlash2, s'il existe, est essayé ensuite) : en place par

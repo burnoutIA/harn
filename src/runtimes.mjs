@@ -214,8 +214,8 @@ export async function buildEngine(sheet, tools, onLog = () => {}) {
   const backend = `cuda${Number.parseInt(tools.nvcc, 10)}`;
   const runtimeId = `${sheet.id}-${backend}`;
   const existing = getState().runtimes[runtimeId];
-  // Un mélange de PR : l'identité du build compte leurs têtes (harnPatches).
-  const own = sheet.merges?.length ? await harnPatches(sheet) : { build: sheet.ref, dir: sheet.version ?? sheet.ref.slice(0, 12) };
+  // Un mélange de PR ou des correctifs de Harn : l'identité du build les compte (harnPatches).
+  const own = sheet.merges?.length || sheet.patches?.length ? await harnPatches(sheet) : { build: sheet.ref, dir: sheet.version ?? sheet.ref.slice(0, 12) };
   if ((existing?.build ?? existing?.commit) === own.build && (await stat(existing.serverPath).catch(() => null))) return existing;
   const repoDir = path.join(DIRS.runtime, sheet.id, own.dir);
   const buildDir = `build-sm${sheet.cudaArch}`;
@@ -238,6 +238,12 @@ export async function buildEngine(sheet, tools, onLog = () => {}) {
     await extract(archive, parent);
     await rename(unpacked, repoDir);
     await applyMerges(sheet, repoDir, onLog);
+    // git apply hors de tout dépôt (plafond posé au-dessus des sources) : il ne remonte pas jusqu'à
+    // celui qui contiendrait runtime/, et patche simplement les fichiers du dossier.
+    for (const file of own.files ?? []) {
+      onLog(`Correctif de Harn : ${path.basename(file)}`);
+      await runLogged('git', ['apply', file], { cwd: repoDir, env: { ...process.env, GIT_CEILING_DIRECTORIES: path.dirname(repoDir) } }, onLog);
+    }
     // nvcc refuse un g++ trop récent : on lui passe celui que la détection a retenu, par son chemin.
     const hostCompiler = (await run('sh', ['-c', `command -v ${tools.hostCompiler}`])).stdout.trim();
     // Code non relu (fiche isolée) : compilé dans la bulle, sans réseau, ne voyant que ses sources.
@@ -248,7 +254,11 @@ export async function buildEngine(sheet, tools, onLog = () => {}) {
     };
     onLog('Configuration (cmake)');
     await step(['-S', '.', '-B', buildDir, '-DCMAKE_BUILD_TYPE=Release', '-DGGML_CUDA=ON',
-      `-DCMAKE_CUDA_ARCHITECTURES=${sheet.cudaArch}`, `-DCMAKE_CUDA_HOST_COMPILER=${hostCompiler}`, '-DLLAMA_CURL=OFF'], { cwd: repoDir });
+      `-DCMAKE_CUDA_ARCHITECTURES=${sheet.cudaArch}`, `-DCMAKE_CUDA_HOST_COMPILER=${hostCompiler}`,
+      ...(tools.nvccPath ? [`-DCMAKE_CUDA_COMPILER=${tools.nvccPath}`] : []), '-DLLAMA_CURL=OFF',
+      // Sans l'interface web (Harn lance --no-webui) : sinon llama-server la télécharge depuis Hugging
+      // Face à la compilation, et llamAmpere v0.5 refuse le format récent du paquet (build en échec).
+      '-DLLAMA_USE_PREBUILT_UI=OFF'], { cwd: repoDir });
     await step(['--build', buildDir, '-j', String(os.availableParallelism()), '--target', 'llama-server'], { cwd: repoDir, timeout: 90 * 60_000 });
     await writeFile(path.join(repoDir, '.harn-commit'), own.build);
   }
@@ -257,7 +267,7 @@ export async function buildEngine(sheet, tools, onLog = () => {}) {
   const { stdout, stderr } = await run(probe.command, probe.args, { env: engineEnv(binDir), timeout: 30_000 }).catch((error) => error);
   const version = `${stdout ?? ''}${stderr ?? ''}`.match(/version:\s*(\S+)/)?.[1];
   if (!version) throw new Error(`${sheet.label} compilé mais llama-server ne démarre pas`);
-  const info = { kind: sheet.id, label: sheet.label, backend, tag: sheet.version ?? sheet.ref.slice(0, 7) + (sheet.merges?.length ? '+PR' : ''), commit: sheet.ref, build: own.build, version, dir: binDir, serverPath, verified: false, builtWith: `nvcc ${tools.nvcc}, ${tools.hostCompiler}`, installedAt: new Date().toISOString() };
+  const info = { kind: sheet.id, label: sheet.label, backend, tag: sheet.version ?? sheet.ref.slice(0, 7) + (own.files?.length ? '+harn' : '') + (sheet.merges?.length ? '+PR' : ''), commit: sheet.ref, build: own.build, version, dir: binDir, serverPath, verified: false, builtWith: `nvcc ${tools.nvcc}, ${tools.hostCompiler}`, installedAt: new Date().toISOString() };
   update((s) => { s.runtimes[runtimeId] = info; });
   return info;
 }

@@ -17,7 +17,7 @@ const MAX_INSPECT = 12;       // dépôts analysés par passage (chacun : 3 requ
 const MIN_TPS = 15;           // sous ce débit, on ne le propose pas (voir planner, CRAWL_TPS)
 const EVERY_MS = 24 * 60 * 60 * 1000;
 // Monte quand l'analyse d'un dépôt change (annexes mieux reconnues…) : le cache est alors refait.
-const ANALYSIS = 2;
+const ANALYSIS = 3;
 
 // Texte ou vision seulement : pas d'image, de son, d'embeddings.
 const TEXT_TAGS = /^(text-generation|image-text-to-text|conversational)$/;
@@ -48,8 +48,23 @@ async function candidates() {
   return [...seen.values()].sort((a, b) => b.likes - a.likes || b.downloads - a.downloads);
 }
 
+// Au-delà de ~4,5 bits par poids, un modèle ne gagne presque plus en justesse mais chaque token
+// relit tous ses poids : SenseNova Loop 9B en BF16 (18,4 Go) tenait sur la 3090 et sortait 26 tok/s,
+// là où le Q4_K_M (5,8 Go) lit trois fois moins. Les petits modèles (< 6B) souffrent plus de la
+// quantification : 6 bits pour eux (Q6_K).
+const enoughBits = (paramsB) => (paramsB && paramsB < 6 ? 6 : 4.5);
+
+// Parmi les quantifications retenues, à rang égal : la plus petite qui garde assez de bits ; s'il
+// n'y en a aucune, la plus grosse (moins de perte).
+export function pickQuant(options, paramsB) {
+  const rank = ({ verdict }) => (verdict.meetsContext && verdict.meetsSpeed ? 4 : 0) + (verdict.fit === 'full' ? 2 : 0) + (verdict.meetsContext ? 1 : 0);
+  const bits = ({ quant }) => (paramsB ? (quant.bytes * 8) / (paramsB * 1e9) : Infinity);
+  const enough = (option) => bits(option) >= enoughBits(paramsB);
+  return [...options].sort((a, b) => rank(b) - rank(a) || enough(b) - enough(a) || (enough(a) ? a.quant.bytes - b.quant.bytes : b.quant.bytes - a.quant.bytes))[0] ?? null;
+}
+
 // La meilleure quantification pour cette machine : celle qui tient l'objectif, sur la carte de
-// préférence, la plus grosse à égalité (plus de bits, plus juste).
+// préférence, sans bits superflus (voir pickQuant).
 function bestQuant(report, hardware) {
   // PQ/PTQ : quantifications ternaires du moteur Prism, que l'installation par Hugging Face
   // (llama.cpp) ne sait pas servir.
@@ -57,8 +72,7 @@ function bestQuant(report, hardware) {
     const entry = buildEntry({ repo: report.repo, quant, profile: report.profile });
     return { quant, entry, verdict: assess(entry, hardware) };
   }).filter(({ quant, entry }) => plausibleWeights(quant.bytes, paramsOf(entry))).filter(({ verdict }) => verdict.fit !== 'no' && verdict.tps !== null && verdict.tps >= MIN_TPS && verdict.context >= OBJECTIVE.floorContext);
-  const rank = ({ verdict }) => (verdict.meetsContext && verdict.meetsSpeed ? 4 : 0) + (verdict.fit === 'full' ? 2 : 0) + (verdict.meetsContext ? 1 : 0);
-  return options.sort((a, b) => rank(b) - rank(a) || b.quant.bytes - a.quant.bytes)[0] ?? null;
+  return pickQuant(options, options[0] && paramsOf(options[0].entry));
 }
 
 async function inspectCandidate(candidate, hardware) {
@@ -134,7 +148,10 @@ export function checkHub() {
       let inspected = 0;
       for (const candidate of fresh) {
         const cached = cache.get(candidate.repo);
-        if (cached && cached.lastModified === candidate.lastModified && cached.hardwareKey === hardwareKey(hardware) && cached.analysis === ANALYSIS) { items.push({ ...cached, likes: candidate.likes, downloads: candidate.downloads }); continue; }
+        // Sans moteur la dernière fois : réanalysé dès qu'un moteur connaît l'architecture (moteur
+        // ajouté après accord, version officielle plus récente), sinon il resterait « sans moteur ».
+        const engineArrived = cached?.engineMissing && Boolean((await enginesFor(cached.engineMissing, hardware).catch(() => null))?.length);
+        if (cached && !engineArrived && cached.lastModified === candidate.lastModified && cached.hardwareKey === hardwareKey(hardware) && cached.analysis === ANALYSIS) { items.push({ ...cached, likes: candidate.likes, downloads: candidate.downloads }); continue; }
         // La limite freine les dépôts nouveaux ou modifiés ; un dépôt déjà connu à réanalyser (autre
         // machine, analyse améliorée) passe quand même, sinon la liste se viderait pendant des jours.
         const known = cached && cached.lastModified === candidate.lastModified;

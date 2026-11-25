@@ -450,3 +450,18 @@ test('RDNA Boosts : proposé aux Radeon RDNA4 sous Linux, deux façons d’antic
   assert.deepEqual(radeonVulkanEnv({ backend: 'hip' }, r9700), {});
   assert.deepEqual(radeonVulkanEnv({ backend: 'vulkan' }, named('NVIDIA GeForce RTX 3090', 8.6)), {});
 });
+
+test('Veille : la plus petite quantification qui garde assez de bits, pas la plus grosse qui tient', async () => {
+  const { pickQuant } = await import('../src/watch.mjs');
+  const ok = { fit: 'full', meetsContext: true, meetsSpeed: true };
+  const option = (quant, gigabytes, verdict = ok) => ({ quant: { quant, bytes: gigabytes * 1e9 }, verdict });
+  // SenseNova Loop 9B sur une 3090 : tout tient, BF16 était retenu (26 tok/s mesurés).
+  const loop = [option('Q4_K_M', 5.82), option('Q5_K_M', 6.67), option('Q8_0', 9.8), option('BF16', 18.42)];
+  assert.equal(pickQuant(loop, 9).quant.quant, 'Q4_K_M');
+  // Sous 4,5 bits seulement : la plus grosse.
+  assert.equal(pickQuant([option('Q2_K', 3.4), option('Q3_K_M', 4.4)], 9).quant.quant, 'Q3_K_M');
+  // Le rang passe avant : un Q4_K_M qui déborde de la carte cède au Q3 qui tient.
+  assert.equal(pickQuant([option('Q3_K_M', 4.4), option('Q4_K_M', 5.82, { ...ok, fit: 'partial' })], 9).quant.quant, 'Q3_K_M');
+  // Petit modèle : 6 bits au moins.
+  assert.equal(pickQuant([option('Q4_K_M', 2.5), option('Q6_K', 3.3), option('Q8_0', 4.3)], 4).quant.quant, 'Q6_K');
+});

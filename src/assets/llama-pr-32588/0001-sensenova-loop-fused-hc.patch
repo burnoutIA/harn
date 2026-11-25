@@ -1,0 +1,359 @@
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 7e6d357..fffe7b5 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2460,6 +2460,7 @@ extern "C" {
+     // Softmax over dst, add eps, normalize over src, then repeat normalization
+     // over dst followed by src for iterations 1 through n_iter - 1.
+     // Supports hc = 4, or hc = 2 with eps = 0 using stable log-domain normalization.
++    // scale == NULL scales by 1, base == NULL adds 0.
+     GGML_API struct ggml_tensor * ggml_dsv4_hc_comb(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * mixes,
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index c07e052..c234b5b 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11440,8 +11440,8 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
+     const ggml_tensor * base  = dst->src[2];
+ 
+     GGML_ASSERT(mixes->type == GGML_TYPE_F32);
+-    GGML_ASSERT(scale->type == GGML_TYPE_F32);
+-    GGML_ASSERT(base->type == GGML_TYPE_F32);
++    GGML_ASSERT(scale == nullptr || scale->type == GGML_TYPE_F32);
++    GGML_ASSERT(base == nullptr || base->type == GGML_TYPE_F32);
+     GGML_ASSERT(dst->type == GGML_TYPE_F32);
+ 
+     const int64_t hc = dst->ne[0];
+@@ -11454,13 +11454,16 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
+     GGML_ASSERT(dst->ne[0] == hc);
+     GGML_ASSERT(dst->ne[1] == hc);
+     GGML_ASSERT(dst->ne[2] == n_tokens);
+-    GGML_ASSERT(scale->ne[0] >= 3);
+-    GGML_ASSERT(base->ne[0] == hc_mix_dim);
++    GGML_ASSERT(scale == nullptr || scale->ne[0] >= 3);
++    GGML_ASSERT(base == nullptr || base->ne[0] == hc_mix_dim);
+ 
+     GGML_TENSOR_LOCALS(size_t, nbm, mixes, nb);
+-    GGML_TENSOR_LOCALS(size_t, nbs, scale, nb);
+-    GGML_TENSOR_LOCALS(size_t, nbb, base,  nb);
+     GGML_TENSOR_LOCALS(size_t, nbd, dst,   nb);
++    const size_t nbs0 = scale ? scale->nb[0] : 0;
++    const size_t nbb0 = base  ? base->nb[0]  : 0;
++    // base == NULL: read 0 from a zero stride into a local zero
++    static const float zero = 0.0f;
++    const char * base_data = base ? (const char *) base->data : (const char *) &zero;
+ 
+     const float eps = ggml_get_op_params_f32(dst, 0);
+     const int32_t n_iter = ggml_get_op_params_i32(dst, 1);
+@@ -11474,7 +11477,7 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
+     const int64_t it0 = dr * ith;
+     const int64_t it1 = MIN(it0 + dr, n_tokens);
+ 
+-    const float scale_comb = *(const float *) ((const char *) scale->data + 2*nbs0);
++    const float scale_comb = scale ? *(const float *) ((const char *) scale->data + 2*nbs0) : 1.0f;
+ 
+     for (int64_t it = it0; it < it1; ++it) {
+         float comb[16];
+@@ -11482,7 +11485,7 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
+         if (hc == 2) {
+             for (int64_t i = 0; i < 4; ++i) {
+                 const float xv = *(const float *) ((const char *) mixes->data + (comb_offset + i)*nbm0 + it*nbm1);
+-                const float bv = *(const float *) ((const char *) base->data + (comb_offset + i)*nbb0);
++                const float bv = *(const float *) ((const char *) base_data + (comb_offset + i)*nbb0);
+                 comb[i] = xv * scale_comb + bv;
+             }
+             ggml_dsv4_hc_comb_two(comb, n_iter);
+@@ -11499,7 +11502,7 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
+             for (int64_t idst = 0; idst < hc; ++idst) {
+                 const int64_t idx = idst + hc*isrc;
+                 const float xv = *(const float *) ((const char *) mixes->data + (comb_offset + idx)*nbm0 + it*nbm1);
+-                const float bv = *(const float *) ((const char *) base->data  + (comb_offset + idx)*nbb0);
++                const float bv = *(const float *) ((const char *) base_data  + (comb_offset + idx)*nbb0);
+                 const float v = xv * scale_comb + bv;
+                 comb[idx] = v;
+                 max = MAX(max, v);
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
+index 2d0b3cf..c04c409 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -100,6 +100,100 @@ static __global__ void dsv4_hc_comb_f32(
+     }
+ }
+ 
++// Two streams (SenseNova Loop): the same log-domain map as the CPU (ggml_dsv4_hc_comb_two), one token per thread.
++static __device__ __forceinline__ float dsv4_hc_softplus(float x) {
++    return x > 20.0f ? x : log1pf(expf(x));
++}
++
++static __global__ void dsv4_hc_comb2_f32(
++        const float * mixes,
++        const float * scale,
++        const float * base,
++        float * dst,
++        int64_t n_tokens,
++        int64_t sm0,
++        int64_t sm1,
++        int64_t ss0,
++        int64_t sb0,
++        int64_t sd0,
++        int64_t sd1,
++        int64_t sd2,
++        int32_t n_iter) {
++    constexpr int comb_offset = 4;
++
++    ggml_cuda_pdl_lc();
++    const int64_t it = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++
++    if (it >= n_tokens) {
++        return;
++    }
++
++    ggml_cuda_pdl_sync();
++
++    const float scale_comb = scale ? scale[2*ss0] : 1.0f;
++    float comb[4];
++    for (int i = 0; i < 4; ++i) {
++        comb[i] = mixes[(comb_offset + i)*sm0 + it*sm1] * scale_comb + (base ? base[(comb_offset + i)*sb0] : 0.0f);
++    }
++
++    const float d0 = comb[0] - comb[1];
++    const float d1 = comb[2] - comb[3];
++    if (fabsf(d0) > FLT_MAX/8 || fabsf(d1) > FLT_MAX/8) {
++        // Keep finite inputs valid when their differences exceed the F32 range.
++        double logs[] = {comb[0], comb[1], comb[2], comb[3]};
++        for (int32_t n = 0; n < n_iter; ++n) {
++            for (int axis = 0; axis < 2; ++axis) {
++                for (int row = 0; row < 2; ++row) {
++                    const int i = axis == 0 ? 2*row : row;
++                    const int j = i + (axis == 0 ? 1 : 2);
++                    const double diff = logs[i] - logs[j];
++                    const double norm = log1p(exp(-fabs(diff)));
++                    logs[i] = -fmax(-diff, 0.0) - norm;
++                    logs[j] = -fmax( diff, 0.0) - norm;
++                }
++            }
++        }
++        for (int i = 0; i < 4; ++i) {
++            comb[i] = exp(logs[i]);
++        }
++    } else {
++        float a = dsv4_hc_softplus(-d1) - dsv4_hc_softplus(-d0);
++        float b = dsv4_hc_softplus(d1) - dsv4_hc_softplus(d0);
++        if (n_iter > 1) {
++            const float hi = fmaxf(a, 0.0f) + fmaxf(b, 0.0f);
++            const float lo = -(fmaxf(-a, 0.0f) + fmaxf(-b, 0.0f));
++            const float range = hi - lo;
++            const float log_two = logf(2.0f);
++            float power = -dsv4_hc_softplus(-range) + log_two;
++            float sum = 0.0f;
++            bool have_sum = false;
++            // Power the normalization map for the requested finite iteration count.
++            for (uint32_t n = n_iter - 1; n; n >>= 1) {
++                if (n & 1) {
++                    sum = have_sum ? (sum + dsv4_hc_softplus(power - sum)) - dsv4_hc_softplus((sum + power) - range) : power;
++                    have_sum = true;
++                }
++                if (n > 1) {
++                    power = (power - dsv4_hc_softplus(2.0f*power - range)) + log_two;
++                }
++            }
++            const float shift = dsv4_hc_softplus(sum - hi) - dsv4_hc_softplus(sum + lo);
++            a += shift;
++            b += shift;
++        }
++        comb[0] = 1.0f / (1.0f + expf(-a));
++        comb[1] = 1.0f / (1.0f + expf(-b));
++        comb[2] = 1.0f / (1.0f + expf( a));
++        comb[3] = 1.0f / (1.0f + expf( b));
++    }
++
++    for (int isrc = 0; isrc < 2; ++isrc) {
++        for (int idst = 0; idst < 2; ++idst) {
++            dst[idst*sd0 + isrc*sd1 + it*sd2] = comb[idst + 2*isrc];
++        }
++    }
++}
++
+ template <bool gated>
+ static __global__ void dsv4_hc_pre_f32(
+         const float * x,
+@@ -207,24 +301,25 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+     const ggml_tensor * scale = dst->src[1];
+     const ggml_tensor * base  = dst->src[2];
+ 
++    const int64_t hc = dst->ne[0];
++    const int64_t hc_mix_dim = (2 + hc)*hc;
++
+     GGML_ASSERT(mixes->type == GGML_TYPE_F32);
+-    GGML_ASSERT(scale->type == GGML_TYPE_F32);
+-    GGML_ASSERT(base->type == GGML_TYPE_F32);
++    GGML_ASSERT(scale == nullptr || scale->type == GGML_TYPE_F32);
++    GGML_ASSERT(base == nullptr || base->type == GGML_TYPE_F32);
+     GGML_ASSERT(dst->type == GGML_TYPE_F32);
+-
+-    constexpr int64_t hc_mix_dim = (2 + DSV4_HC)*DSV4_HC;
++    GGML_ASSERT(hc == DSV4_HC || hc == 2);
+ 
+     GGML_ASSERT(mixes->ne[0] == hc_mix_dim);
+-    GGML_ASSERT(dst->ne[0] == DSV4_HC);
+-    GGML_ASSERT(dst->ne[1] == DSV4_HC);
++    GGML_ASSERT(dst->ne[1] == hc);
+     GGML_ASSERT(dst->ne[2] == mixes->ne[1]);
+-    GGML_ASSERT(scale->ne[0] >= 3);
+-    GGML_ASSERT(base->ne[0] == hc_mix_dim);
++    GGML_ASSERT(scale == nullptr || scale->ne[0] >= 3);
++    GGML_ASSERT(base == nullptr || base->ne[0] == hc_mix_dim);
+ 
+     GGML_TENSOR_LOCALS(size_t, nbm, mixes, nb);
+-    GGML_TENSOR_LOCALS(size_t, nbs, scale, nb);
+-    GGML_TENSOR_LOCALS(size_t, nbb, base,  nb);
+     GGML_TENSOR_LOCALS(size_t, nbd, dst,   nb);
++    const size_t nbs0 = scale ? scale->nb[0] : 0;
++    const size_t nbb0 = base  ? base->nb[0]  : 0;
+ 
+     const int64_t n_tokens = mixes->ne[1];
+     const float eps = ggml_get_op_params_f32(dst, 0);
+@@ -235,6 +330,20 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+     const dim3 grid_dims((n_tokens + block_size - 1) / block_size, 1, 1);
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+ 
++    if (hc == 2) {
++        GGML_ASSERT(eps == 0.0f);
++        ggml_cuda_kernel_launch(dsv4_hc_comb2_f32, launch_params,
++                (const float *) mixes->data, scale ? (const float *) scale->data : nullptr, base ? (const float *) base->data : nullptr, (float *) dst->data,
++                n_tokens,
++                nbm0 / sizeof(float), nbm1 / sizeof(float),
++                nbs0 / sizeof(float),
++                nbb0 / sizeof(float),
++                nbd0 / sizeof(float), nbd1 / sizeof(float), nbd2 / sizeof(float),
++                n_iter);
++        return;
++    }
++
++    GGML_ASSERT(scale != nullptr && base != nullptr);
+     ggml_cuda_kernel_launch(dsv4_hc_comb_f32, launch_params,
+             (const float *) mixes->data, (const float *) scale->data, (const float *) base->data, (float *) dst->data,
+             n_tokens,
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index fab8c18..8f8a2c2 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -6800,8 +6800,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+         case GGML_OP_GATED_DELTA_NET:
+             return ggml_are_same_stride(op->src[0], op->src[1]);
+         case GGML_OP_DSV4_HC_COMB:
+-            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+-                op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && op->ne[0] == 4;
++            // hc = 4 with scale and base; hc = 2 (eps = 0) with either one optional
++            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
++                (op->ne[0] == 4 ? op->src[1] && op->src[2] && op->src[1]->type == GGML_TYPE_F32 && op->src[2]->type == GGML_TYPE_F32 :
++                 op->ne[0] == 2 && ggml_get_op_params_f32(op, 0) == 0.0f &&
++                    (!op->src[1] || op->src[1]->type == GGML_TYPE_F32) && (!op->src[2] || op->src[2]->type == GGML_TYPE_F32));
+         case GGML_OP_DSV4_HC_PRE:
+             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                 op->type == GGML_TYPE_F32;
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 586e6ec..3748b7f 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -6428,8 +6428,8 @@ struct ggml_tensor * ggml_dsv4_hc_comb(
+         float                 eps,
+         int32_t               n_iter) {
+     GGML_ASSERT(mixes->type == GGML_TYPE_F32);
+-    GGML_ASSERT(scale->type == GGML_TYPE_F32);
+-    GGML_ASSERT(base->type == GGML_TYPE_F32);
++    GGML_ASSERT(scale == NULL || scale->type == GGML_TYPE_F32);
++    GGML_ASSERT(base == NULL || base->type == GGML_TYPE_F32);
+     GGML_ASSERT(n_iter > 0);
+ 
+     const int64_t hc_mix_dim = mixes->ne[0];
+@@ -6447,14 +6447,8 @@ struct ggml_tensor * ggml_dsv4_hc_comb(
+     GGML_ASSERT(hc == 4 || (hc == 2 && eps == 0.0f));
+     GGML_ASSERT(mixes->ne[2] == 1);
+     GGML_ASSERT(mixes->ne[3] == 1);
+-    GGML_ASSERT(scale->ne[0] >= 3);
+-    GGML_ASSERT(scale->ne[1] == 1);
+-    GGML_ASSERT(scale->ne[2] == 1);
+-    GGML_ASSERT(scale->ne[3] == 1);
+-    GGML_ASSERT(base->ne[0] == hc_mix_dim);
+-    GGML_ASSERT(base->ne[1] == 1);
+-    GGML_ASSERT(base->ne[2] == 1);
+-    GGML_ASSERT(base->ne[3] == 1);
++    GGML_ASSERT(scale == NULL || (scale->ne[0] >= 3 && scale->ne[1] == 1 && scale->ne[2] == 1 && scale->ne[3] == 1));
++    GGML_ASSERT(base == NULL || (base->ne[0] == hc_mix_dim && base->ne[1] == 1 && base->ne[2] == 1 && base->ne[3] == 1));
+ 
+     struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hc, hc, n_tokens);
+ 
+diff --git a/src/models/models.h b/src/models/models.h
+index 540180e..093847b 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -6,6 +6,7 @@
+ 
+ // note: almost all graphs require at least sqrtf, so include cmath globally
+ #include <cmath>
++#include <cstdlib>
+ #include <map>
+ 
+ class llama_memory_hybrid_idx_context;
+@@ -2869,6 +2870,11 @@ struct llama_model_sensenova_loop : public llama_model_qwen35 {
+         };
+ 
+         routing build_route(ggml_tensor * residual, ggml_tensor * weight, ggml_tensor * bias, int il);
++        // LLAMA_SENSENOVA_COMPOSITE=1: the element-wise routing graph, kept as a reference for the fused ops
++        static bool composite_routing() {
++            static const bool composite = [] { const char * v = getenv("LLAMA_SENSENOVA_COMPOSITE"); return v && *v && *v != '0'; }();
++            return composite;
++        }
+         static void build_sinkhorn(ggml_context * ctx, ggml_tensor * mix[4], uint32_t iterations) {
+             ggml_tensor * d0 = ggml_sub(ctx, mix[0], mix[1]);
+             ggml_tensor * d1 = ggml_sub(ctx, mix[2], mix[3]);
+diff --git a/src/models/sensenova-loop.cpp b/src/models/sensenova-loop.cpp
+index 209d6ab..8ec38e8 100644
+--- a/src/models/sensenova-loop.cpp
++++ b/src/models/sensenova-loop.cpp
+@@ -1,6 +1,7 @@
+ #include "models.h"
+ 
+ #include <cmath>
++#include <cstdlib>
+ #include <stdexcept>
+ 
+ void llama_model_sensenova_loop::load_arch_hparams(llama_model_loader & ml) {
+@@ -137,6 +138,22 @@ llama_model_sensenova_loop::graph::routing llama_model_sensenova_loop::graph::bu
+     };
+ 
+     routing result{};
++    if (!composite_routing()) {
++        // Fused hyper-connection ops: one kernel each for the read, the Sinkhorn map and the write,
++        // instead of ~90 tiny element-wise kernels per route (56 layer passes per token).
++        result.input = ggml_dsv4_hc_pre(ctx0, residual, ggml_sigmoid(ctx0, ggml_view_2d(ctx0, logits, 2, nt, logits->nb[1], 0)));
++        if (hparams.mhc_pre_scale != 1.0f) {
++            result.input = ggml_scale(ctx0, result.input, hparams.mhc_pre_scale);
++        }
++        result.post = ggml_scale(ctx0, ggml_sigmoid(ctx0, ggml_view_2d(ctx0, logits, 2, nt, logits->nb[1], 2*sizeof(float))), 2.0f);
++        if (!hparams.mhc_fixed_identity) {
++            // [dst, src, nt] stored as [4, nt]: rows survive the output crop's get_rows
++            ggml_tensor * comb = ggml_dsv4_hc_comb(ctx0, logits, nullptr, nullptr, 0.0f, hparams.dsv4_hc_sinkhorn_iters);
++            result.mix = ggml_reshape_2d(ctx0, comb, 4, nt);
++        }
++        cb(result.input, "mhc_input", il);
++        return result;
++    }
+     ggml_tensor * a = ggml_view_2d(ctx0, residual, n_embd, nt, residual->nb[2], 0);
+     ggml_tensor * b = ggml_view_2d(ctx0, residual, n_embd, nt, residual->nb[2], residual->nb[1]);
+     result.input = ggml_add(ctx0, ggml_mul(ctx0, a, ggml_sigmoid(ctx0, row(0))), ggml_mul(ctx0, b, ggml_sigmoid(ctx0, row(1))));
+@@ -159,6 +176,12 @@ llama_model_sensenova_loop::graph::routing llama_model_sensenova_loop::graph::bu
+ ggml_tensor * llama_model_sensenova_loop::graph::build_merge(
+         ggml_tensor * residual, ggml_tensor * branch, const routing & route) {
+     const int64_t nt = branch->ne[1];
++    if (!composite_routing()) {
++        // hc_comb gives comb[dst + 2*src] = (sigmoid(a), sigmoid(b), sigmoid(-a), sigmoid(-b)); the
++        // checkpoint mixes next_a = a*mix0 + b*mix1, next_b = a*mix2 + b*mix3: hc_post reads its transpose.
++        ggml_tensor * comb = route.mix ? ggml_transpose(ctx0, ggml_reshape_3d(ctx0, route.mix, 2, 2, nt)) : nullptr;
++        return ggml_dsv4_hc_post(ctx0, branch, residual, route.post, comb);
++    }
+     ggml_tensor * a = ggml_view_2d(ctx0, residual, n_embd, nt, residual->nb[2], 0);
+     ggml_tensor * b = ggml_view_2d(ctx0, residual, n_embd, nt, residual->nb[2], residual->nb[1]);
+     ggml_tensor * next_a = a;
