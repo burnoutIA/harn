@@ -5,7 +5,7 @@ import { download } from './download.mjs';
 import { adoptLocalCopy, findLocalCopies } from './local-files.mjs';
 import { DIRS } from './paths.mjs';
 import { assess } from './planner.mjs';
-import { installGemmaChallenge, installHyperQwen, installInk2, installLfm3, installRadiance, installStrata, installStrataInkling, installStrataPack, strataInklingTokenizer } from './runtimes.mjs';
+import { installGemmaChallenge, installHyperQwen, installInk2, installLfm3, installRadiance, installRadianceNative, installStrata, installStrataInkling, installStrataPack, strataInklingTokenizer } from './runtimes.mjs';
 import { getState, update } from './state.mjs';
 
 // Fichiers d'un modèle : copies locales reprises, téléchargements vérifiés, journal d'installation.
@@ -95,6 +95,11 @@ export async function installModelFiles(model, { ggufDir: forcedDir = null } = {
         const runtime = await installStrataInkling(getState().hardware, onLog);
         const file = (name) => paths[name] ?? path.join(dir, name);
         await strataInklingTokenizer(runtime, file('tokenizer.json'), file('chat_template.jinja'), onLog);
+      }
+      // Radiance natif : le serveur, ses noyaux RDNA4 et ses architectures, compilés dans la bulle.
+      if (model.engine === 'radiance-native') {
+        note('Compilation de Radiance (dans la bulle) : le serveur, les noyaux RDNA4 et les architectures');
+        await installRadianceNative(getState().hardware, (line) => { log(line); update((s) => { s.models[model.id].log = String(line).slice(-400); }); });
       }
       // Un Flash-Next ajouté depuis Hugging Face : Strata le prépare à partir de ces fichiers.
       if (model.strataPack) {

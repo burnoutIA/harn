@@ -1047,6 +1047,77 @@ export async function strataInklingTokenizer(runtime, tokenizerJson, template, o
   return out;
 }
 
+// ── Radiance natif : le moteur C++/HIP de StillDeadcode (Codeberg), pas l'image vLLM « radiance » ──
+// Un serveur OpenAI à lui, ses noyaux RDNA4 (libr4d, gfx1200/gfx1201), ses architectures en
+// greffons .so (arch/inkling2) et ses conteneurs .rad. Inkling 2 Mini n'est pas encore sur main :
+// la PR Tangenius/radiance#1 (d34cc35), empilée sur StillDeadcode/radiance#613 → #608 → #585/#586,
+// toutes ouvertes le 2026-11-26. Mesuré ce jour-là sur une R9700, conteneur gostar77 (experts NVFP4,
+// le reste en int8, DSpark 7) : 115-130 tok/s en code jusqu'à 100k, ~105 à 250k (llama.cpp : 28,
+// ink2 : 65, Strata SQ-10 : 78) ; préremplissage ~5 200 tok/s à 45k ; chargement en 6 s.
+// Compilé dans la bulle avec le ROCm de Harn : ni Docker ni réseau. Les en-têtes de FFmpeg
+// (libav*-dev) donnent le décodage des images ; sans eux le serveur ne lit que le texte.
+// Les tests ne sont pas compilés (museglimmer_test ne passe pas avec ce clang, sans effet sur le serveur).
+export const RADIANCE_NATIVE = {
+  repo: 'Tangenius/radiance',
+  commit: 'd34cc357ae88402a67b69bed7a1b3dd3c9a54e0f',
+};
+export const FFMPEG_DEV = ['libavformat-dev', 'libavcodec-dev', 'libavutil-dev', 'libswscale-dev', 'libswresample-dev'];
+export async function installRadianceNative(hardware, onLog = () => {}) {
+  if (!LINUX) throw new Error('Radiance n’est installé par Harn que sous Linux');
+  const dir = path.join(DIRS.runtime, 'radiance-native');
+  const src = path.join(dir, `radiance-${RADIANCE_NATIVE.commit.slice(0, 12)}`);
+  const target = rdna4Target(hardware);
+  const buildDir = path.join(src, `build-${target}`);
+  const exe = path.join(buildDir, 'bin', 'radiance');
+  const home = path.join(buildDir, 'radiance_home');
+  const build = `${RADIANCE_NATIVE.commit}@${target}`;
+  const existing = getState().runtimes['radiance-native'];
+  const built = async (file) => Boolean(await stat(file).catch(() => null));
+  if (existing?.build === build && (await built(existing.exe))) return existing;
+  await mkdir(dir, { recursive: true });
+
+  // FFmpeg : demandé avant de compiler, sinon le serveur refuserait chaque image sans le dire.
+  const media = await run('pkg-config', ['--exists', 'libavformat', 'libavcodec', 'libavutil', 'libswscale', 'libswresample']).then(() => true, () => false);
+  if (!media) throw new Error(`Radiance décode les images avec FFmpeg : sudo apt install ${FFMPEG_DEV.join(' ')}`);
+  if (hardware.buildTools && !hardware.buildTools.cmake) throw new Error('Radiance se compile avec cmake : sudo apt install cmake');
+  if (!((await builtCommit(src)) === build && (await built(exe)))) {
+    const archive = await download({
+      id: 'runtime:radiance-native',
+      label: `Radiance (${RADIANCE_NATIVE.repo} ${RADIANCE_NATIVE.commit.slice(0, 7)})`,
+      url: `https://codeberg.org/${RADIANCE_NATIVE.repo}/archive/${RADIANCE_NATIVE.commit}.tar.gz`,
+      dest: path.join(DIRS.downloads, `radiance-${RADIANCE_NATIVE.commit.slice(0, 7)}.tar.gz`),
+    });
+    const unpacked = path.join(dir, 'radiance');
+    for (const folder of [src, unpacked]) await rm(folder, { recursive: true, force: true });
+    await extract(archive, dir);
+    await rename(unpacked, src);
+    // Le ROCm de Harn. -isystem : les en-têtes HIP de la distribution (/usr/include/hip, ROCm 7.1 sur
+    // Ubuntu 26.04) passent sinon devant et ne compilent pas (__ocml_exp10_f32).
+    const rocm = await ensureRocm(onLog);
+    const clang = path.join(rocm, 'llvm', 'bin');
+    const configure = ['-S', src, '-B', buildDir, '-DCMAKE_BUILD_TYPE=Release', `-DRAD_GPU_TARGETS=${target}`, '-DRAD_WITH_HIP=ON', '-DRAD_WITH_FFMPEG=ON', '-DRAD_BUILD_TESTS=OFF',
+      `-DCMAKE_C_COMPILER=${path.join(clang, 'clang')}`, `-DCMAKE_CXX_COMPILER=${path.join(clang, 'clang++')}`, `-DCMAKE_HIP_COMPILER_ROCM_ROOT=${rocm}`,
+      `-DCMAKE_HIP_FLAGS=--rocm-path=${rocm} -isystem ${path.join(rocm, 'include')}`, `-DCMAKE_CXX_FLAGS=-isystem ${path.join(rocm, 'include')}`, `-DCMAKE_PREFIX_PATH=${rocm}`];
+    const env = { ...process.env, PATH: `${path.join(rocm, 'bin')}:${clang}:${process.env.PATH}`, ROCM_PATH: rocm, HIP_PATH: rocm, HIP_PLATFORM: 'amd' };
+    // Dans la bulle : le système en lecture seule, ROCm en lecture, les seules sources en écriture, sans réseau.
+    const step = (args) => {
+      const boxed = sandboxed('cmake', args, { writable: [src], readable: [rocm], cwd: src });
+      const { command, args: full } = niced(boxed.command, boxed.args);
+      return runLogged(command, full, { cwd: src, env, timeout: 90 * 60_000 }, onLog);
+    };
+    onLog(`Configuration de Radiance (HIP ${target}, ROCm ${ROCM.version}), dans la bulle`);
+    await step(configure);
+    onLog('Compilation de Radiance : le serveur, les noyaux RDNA4 et les architectures (~10 min)');
+    await step(['--build', buildDir, '-j', String(os.availableParallelism())]);
+    if (!(await built(exe)) || !(await built(path.join(home, 'architectures', 'inkling2.so')))) throw new Error('Radiance : la compilation n’a pas produit le serveur et ses greffons');
+    await writeFile(path.join(src, '.harn-commit'), build);
+  }
+  const info = { kind: 'radiance-native', commit: RADIANCE_NATIVE.commit, build, dir, src, exe, home,
+    builtWith: `ROCm ${ROCM.version}, ${target}`, installedAt: new Date().toISOString() };
+  update((s) => { s.runtimes['radiance-native'] = info; });
+  return info;
+}
+
 // ── Gemma Challenge : le moteur des soumissions du Fast Gemma Challenge (Hugging Face, 2026) ──
 // La soumission gemma-slayer w188-ctk49-n64 (511 tok/s vérifiés sur A10G) : son serve.py, ses
 // patchs, son vLLM nightly. Deux fiches s'en servent (model.challengeStack) :

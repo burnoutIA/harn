@@ -7,7 +7,7 @@ import { describe, startEngine, stopOthers } from './engine.mjs';
 import { alternates, engineSheet, ensureEngine, recordBuildFailure } from './engines.mjs';
 import { withGpu } from './gpu-queue.mjs';
 import { dflashEligible, gpuProfile, mtpPlan } from './levers.mjs';
-import { HYPERQWEN_ARMS, INK2_ARMS, STRATA_INKLING_ARMS, freeVram, loadWithHeadroom, recipeFor, runtimeKind, startingTuning } from './loading.mjs';
+import { HYPERQWEN_ARMS, INK2_ARMS, RADIANCE_NATIVE_ARMS, STRATA_INKLING_ARMS, freeVram, loadWithHeadroom, recipeFor, runtimeKind, startingTuning } from './loading.mjs';
 import { writeMachineFacts } from './machine-doc.mjs';
 import { downloadFile } from './model-files.mjs';
 import { makePlan, OBJECTIVE } from './planner.mjs';
@@ -199,6 +199,18 @@ async function tuneModelInner(modelId, { startFrom = null, engine = null, onProg
     const second = await trial('Strata', other);
     const [plain, dspark] = first.tuning.drafting === 'dspark' ? [second, first] : [first, second];
     best = better(second, first);
+    if (best === plain && prefersDspark(dspark, plain)) best = dspark;
+    if (best.error) throw new Error(best.error);
+    return finish(model, results, best);
+  }
+  // Radiance natif : DSpark 7 adaptatif, puis sans brouillon. Même règle que Strata pour Inkling :
+  // DSpark gardé s'il gagne en code sans trop reculer ailleurs.
+  if (model.engine === 'radiance-native') {
+    const first = await trial('Radiance', initial.tuning);
+    const other = Object.values(RADIANCE_NATIVE_ARMS).find((arm) => arm.drafting !== (initial.tuning.drafting ?? 'dspark'));
+    const second = await trial('Radiance', other);
+    const [plain, dspark] = first.tuning.drafting === 'off' ? [first, second] : [second, first];
+    let best = better(second, first);
     if (best === plain && prefersDspark(dspark, plain)) best = dspark;
     if (best.error) throw new Error(best.error);
     return finish(model, results, best);

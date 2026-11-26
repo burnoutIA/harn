@@ -409,6 +409,37 @@ export const MODELS = [
     evidence: { gpu: 'NVIDIA GeForce RTX 3090', tps4k: 84, note: 'strata-inkling 0.1.67 CUDA sm_86 (Strata 2af30cc), SQ-20, KV f16, 131k : 84 tok/s sans brouillon, 70 après 34k ; DSpark : 115 en code, 77 en prose ; préremplissage ~1 830 tok/s' },
   },
   {
+    // Inkling 2 Mini servi par Radiance (StillDeadcode, C++/HIP pour RDNA4, PR Tangenius/radiance#1,
+    // installRadianceNative), dans le conteneur .rad de gostar77 : experts NVFP4 tels que publiés,
+    // couches denses et tête en int8 tourné, brouillon DSpark 7, encodeur d'image bf16. Mesuré le
+    // 2026-11-26 sur une R9700 (code, réflexion coupée, 4 × 1 000 tokens) : 130 tok/s à vide, 127 à
+    // 45k, 115 à 99k, 118 à 162k, 104 à 231k ; sans brouillon ~87. Préremplissage ~5 200 tok/s à 45k.
+    // Banc d'intelligence de Harn (glouton), trois passages : 108, 117, 119. L'échantillonnage de la
+    // fiche (0,6 / 0,95 / 20) : la prémisse impossible « Valjean et d'Artagnan » repérée 3 fois sur 3,
+    // contre 0 sur 3 en glouton (qui invente un chapitre).
+    id: 'inkling-2-mini-radiance',
+    name: 'Inkling 2 Mini',
+    variant: 'int8 + DSpark · Radiance',
+    tagline: 'Le MoE en boucle de Thinking Machines servi par Radiance, le moteur natif RDNA4 de StillDeadcode : 150k, la vision et le brouillon DSpark, ~115-130 tok/s en code et ~5 000 tok/s de lecture des prompts sur une R9700.',
+    engine: 'radiance-native',
+    repo: 'gostar77/inkling2-mini-i8-dspark-radiance',
+    files: [
+      { name: 'inkling2-mini-i8-vl-dspark.rad', bytes: 19_141_197_824, sha256: 'd31e9f78a71ae7b10929a2a294d342167339b611bb0ac17dcb19b8da9173b4d2' },
+    ],
+    // Sur une R9700 : 17,4 Gio de poids et d'encodeur, le reste au cache KV int8 (~13 Gio, quatre
+    // conversations de 150k). Mesuré sur 32 Go seulement.
+    needs: { vramGiB: 30, ramGiB: 32 },
+    contextByVram: [[30, 153600]],
+    quality: 114,
+    paramsB: 26,
+    reasoning: true,
+    vision: true,
+    moe: null,
+    sampling: { temperature: 0.6, top_p: 0.95, top_k: 20, min_p: 0 },
+    reasoningLevels: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+    evidence: { gpu: 'AMD Radeon AI PRO R9700', tps4k: 129, note: 'Radiance d34cc35 (Tangenius/radiance#1) HIP gfx1201, ROCm 10.1, KV i8, DSpark 7 adaptatif, 150k : 115-130 tok/s en code jusqu’à 100k, ~105 à 230k ; préremplissage ~5 200 tok/s' },
+  },
+  {
     // LFM3 1.7B de Liquid AI, point de contrôle QAD (distillé pour retrouver en Q4_0 la justesse du
     // BF16), servi par notre moteur écrit de zéro (burnoutIA/moteurs, lfm3/, installLfm3). Décodage
     // +24 à +44 % sur llama.cpp : R9700 ~395 tok/s (279), 3090 514 (366). Validé contre llama.cpp :
@@ -558,7 +589,7 @@ export async function hfSha256(repo, file) {
 }
 // Strata (Flash-Next et Inkling), HyperQwen, Radiance, la pile du Gemma Challenge et les moteurs sur mesure (ink2, lfm3) se lancent par leurs
 // propres scripts, avec leurs propres réglages : ni recette llama-server, ni repli sur moins de contexte au chargement.
-export const ownLauncher = (model) => ['strata', 'hyperqwen', 'radiance', 'gemma-challenge', 'ink2', 'lfm3', 'strata-inkling'].includes(model.engine);
+export const ownLauncher = (model) => ['strata', 'hyperqwen', 'radiance', 'gemma-challenge', 'ink2', 'lfm3', 'strata-inkling', 'radiance-native'].includes(model.engine);
 export const totalBytes = (model) => model.files.reduce((sum, file) => sum + file.bytes, 0) + (model.mmproj?.bytes ?? 0);
 
 export function contextFor(model, vramGiB) {

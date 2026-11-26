@@ -44,4 +44,6 @@ export const PORTS = {
   lfm3: Number(process.env.HARN_LFM3_PORT ?? 4756),
   // Strata pour Inkling 2 Mini (strata-inkling, son serveur OpenAI).
   strataInkling: Number(process.env.HARN_STRATA_INKLING_PORT ?? 4757),
+  // Radiance natif (StillDeadcode, C++/HIP), son serveur OpenAI.
+  radianceNative: Number(process.env.HARN_RADIANCE_NATIVE_PORT ?? 4758),
 };

@@ -264,6 +264,9 @@ export async function deleteModel(modelId) {
     // Le moteur sert aux deux packs : il ne part qu'avec le dernier.
     await remove(path.join(DIRS.models, modelId));
     if (!MODELS.some((m) => m.engine === 'strata-inkling' && m.id !== model.id && getState().models[m.id]?.installedAt)) await remove(path.join(DIRS.runtime, 'strata-inkling'));
+  } else if (model.engine === 'radiance-native') {
+    await remove(path.join(DIRS.models, modelId));
+    await remove(path.join(DIRS.runtime, 'radiance-native'));
   } else if (model.engine === 'gemma-challenge') {
     // Le moteur sert aux deux fiches : seuls les poids de celle-ci partent, sauf si c'est la dernière.
     const other = MODELS.some((m) => m.engine === 'gemma-challenge' && m.id !== model.id && getState().models[m.id]?.installedAt);
@@ -281,6 +284,7 @@ export async function deleteModel(modelId) {
     if (model.engine === 'radiance') delete s.runtimes.radiance;
     if (model.engine === 'ink2') delete s.runtimes.ink2;
     if (model.engine === 'lfm3') delete s.runtimes.lfm3;
+    if (model.engine === 'radiance-native') delete s.runtimes['radiance-native'];
     if (model.engine === 'strata-inkling' && !MODELS.some((m) => m.engine === 'strata-inkling' && m.id !== model.id && s.models[m.id]?.installedAt)) delete s.runtimes['strata-inkling'];
     if (model.engine === 'gemma-challenge') {
       const runtime = s.runtimes['gemma-challenge'];

@@ -40,6 +40,12 @@ export const STRATA_INKLING_ARMS = {
   plain: { context: 131072, drafting: 'off', strataInklingArm: '128k · sans brouillon · Strata' },
   dspark: { context: 131072, drafting: 'dspark', strataInklingArm: '128k · DSpark · Strata' },
 };
+// Radiance natif (radiance-native) : DSpark 7 sur fenêtre adaptative, ou sans brouillon. 150k par
+// conversation (choix de l'utilisateur, 2026-11-26), quatre conversations, cache KV int8.
+export const RADIANCE_NATIVE_ARMS = {
+  dspark: { context: 153600, drafting: 'dspark', radianceNativeArm: '150k · DSpark 7 · Radiance' },
+  plain: { context: 153600, drafting: 'off', radianceNativeArm: '150k · sans brouillon · Radiance' },
+};
 // Le moteur sur mesure de LFM3 : un seul réglage, 131k en KV f16 (5,8 Gio sur la carte).
 export const LFM3_TUNING = { context: 131072, kv: 'f16', lfm3Arm: '128k · KV f16 · moteur sur mesure' };
 // Les fiches du moteur du Gemma Challenge : un seul réglage chacune.
@@ -54,6 +60,41 @@ const QAT_DROPPED = ['LM_HEAD_PRUNE', 'LM_HEAD_PRUNE_REQUIRE', 'LM_HEAD_PRUNE_DS
 // serve.py n'a pas d'argument libre : ses arguments de vLLM reçoivent les parseurs au moment où il
 // les passe à execvpe, sans modifier son code.
 const withArgs = (extra) => `import os, serve; _exec = os.execvpe; os.execvpe = lambda f, a, e: _exec(f, a + ${JSON.stringify(extra)}, e); serve.main()`;
+// Le serveur de Radiance lit une configuration YAML, écrite ici à chaque lancement pour ce modèle et
+// ce réglage. Sa clé : RADIANCE_API_KEY, que la configuration nomme (api-key-env) sans la contenir.
+// Les deux variables RADIANCE_REL_* sont celles de la PR Tangenius/radiance#1 : la vérification d'une
+// conversation seule passe par la bande compacte (95k : 103 → 135 tok/s sur une R9700).
+// L'échantillonnage de la fiche devient le défaut des requêtes qui n'en donnent pas.
+function radianceNativeRecipe(model, tuning, state) {
+  const runtime = state.runtimes['radiance-native'];
+  if (!runtime) throw new Error('Radiance n’est pas installé');
+  const endpoint = `http://127.0.0.1:${PORTS.radianceNative}`;
+  const arm = { ...RADIANCE_NATIVE_ARMS.dspark, ...tuning };
+  const file = state.models[model.id]?.paths?.[model.files[0].name] ?? path.join(DIRS.models, model.id, model.files[0].name);
+  const s = model.sampling;
+  const yaml = [
+    `# Écrit par Harn pour ${model.id} (${arm.radianceNativeArm}).`,
+    'server:', '  host: "127.0.0.1"', `  port: ${PORTS.radianceNative}`, '  api-key-env: RADIANCE_API_KEY', '  kernels: libr4d',
+    'memory:', `  gpu-headroom-mib: ${HEADROOM_MIN_MIB}`,
+    'models:', `  ${model.id}:`, `    model: ${JSON.stringify(file)}`, '    tp: 1', '    kv-cache-dtype: i8', `    max-model-len: ${arm.context}`, '    max-num-seqs: 4',
+    `    num-speculative-tokens: ${arm.drafting === 'off' ? 0 : 7}`, ...(arm.drafting === 'off' ? [] : ['    draft-window: adaptive']),
+    `    temp: ${s.temperature}`, `    top-p: ${s.top_p}`, `    top-k: ${s.top_k}`, `    min-p: ${s.min_p}`, '',
+  ].join('\n');
+  const configFile = path.join(runtime.dir, 'configs', `${model.id}-${arm.drafting}.yaml`);
+  mkdirSync(path.dirname(configFile), { recursive: true });
+  writeFileSync(configFile, yaml);
+  return {
+    modelId: model.id,
+    label: displayName(model),
+    command: runtime.exe,
+    args: ['--config', configFile],
+    cwd: runtime.dir,
+    env: { RADIANCE_HOME: runtime.home, RADIANCE_API_KEY: engineKey(), RADIANCE_REL_COMPACT_MIN: '1', RADIANCE_REL_VARIANT: '2' },
+    endpoint,
+    health: `${endpoint}/health`,
+    context: arm.context,
+  };
+}
 function challengeRecipe(model, runtime) {
   const stack = model.challengeStack === 'qat' ? runtime?.qat : (runtime?.submissionStack ?? (runtime?.model && { model: runtime.model, drafter: runtime.drafter }));
   if (!stack) throw new Error('Ce modèle du Gemma Challenge n’est pas installé');
@@ -116,6 +157,7 @@ export function startingTuning(model, hardware) {
   if (model.engine === 'ink2') return INK2_ARMS.plain;
   if (model.engine === 'lfm3') return LFM3_TUNING;
   if (model.engine === 'strata-inkling') return STRATA_INKLING_ARMS.plain;
+  if (model.engine === 'radiance-native') return RADIANCE_NATIVE_ARMS.dspark;
   if (model.engine === 'gemma-challenge') return GEMMA_CHALLENGE_TUNING[model.challengeStack];
   const verdict = assess(model, hardware);
   const tuning = defaultTuning(model, verdict.context, hardware, verdict.kv === 'int8' ? 'q8_0' : verdict.kv);
@@ -281,6 +323,7 @@ export function recipeFor(model, tuning, { port = PORTS.engine } = {}) {
       context: arm.context,
     };
   }
+  if (model.engine === 'radiance-native') return radianceNativeRecipe(model, tuning, state);
   if (model.engine === 'gemma-challenge') return challengeRecipe(model, state.runtimes['gemma-challenge']);
   const runtime = state.runtimes[`${runtimeKind(model, tuning)}-${tuning.backend}`];
   if (!runtime) throw new Error(`Moteur ${runtimeKind(model, tuning)} ${tuning.backend} non installé`);
