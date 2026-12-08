@@ -38,6 +38,7 @@ import { lanDetails, startLan, stopLan } from './lan.mjs';
 import { addPeer, decideRemote, peersReport, refreshPeers, removePeer, setPilotKey, startPeers } from './peers.mjs';
 import { applyUpdate, checkForUpdate, watchForUpdates } from './updater.mjs';
 import { checkHub, dismissHub, watchHub } from './watch.mjs';
+import { applyEngineUpdate, checkEngines, watchEngines } from './engine-updates.mjs';
 
 const ORIGIN = `http://127.0.0.1:${PORTS.app}`;
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2' };
@@ -418,6 +419,18 @@ async function api(req, res, url) {
       try { await applyUpdate(activity()); return json(res, 200, { ok: true }); } catch (error) { return json(res, 409, { error: error.message }); }
     }
   }
+  // Veille des moteurs : relancer la vérification, passer un moteur à la version relevée (code tiers :
+  // seulement depuis la fenêtre, sur un clic de l'utilisateur).
+  if (parts[1] === 'engines' && parts[2] === 'watch') {
+    if (!fromOurPage(req)) return json(res, 403, { error: 'À faire depuis la fenêtre de Harn' });
+    if (parts[3] === 'check') { background(checkEngines()); return json(res, 202, { ok: true }); }
+    if (parts[3] === 'apply') {
+      const body = await new Response(req).json().catch(() => ({}));
+      if (getState().engineWatch?.applying) return json(res, 409, { error: 'Une mise à jour de moteur est déjà en cours' });
+      background(applyEngineUpdate(String(body.id ?? '')));
+      return json(res, 202, { ok: true });
+    }
+  }
   // Veille Hugging Face : relancer la recherche, écarter une proposition.
   if (parts[1] === 'watch') {
     if (!fromOurPage(req)) return json(res, 403, { error: 'À faire depuis la fenêtre de Harn' });
@@ -680,6 +693,7 @@ async function main() {
     resetComboState();
     watchForUpdates();
     watchHub();
+    watchEngines();
     watchImageHub();
     watchIdle();
     watchCombo();

@@ -136,7 +136,9 @@ export async function downloadFile(model, file) {
   return download({
     id: `model:${model.id}:${file.name}`,
     label: file.name,
-    url: downloadUrl(file.repo, file.name),
+    // remote : le fichier pris ailleurs dans le dépôt sous un autre nom (Qwen4 UD-Q5_K_XL : la table
+    // engram Q8_0 du dossier Q8_0, même contenu au numéro de fichier près, posée comme fichier 2 sur 2).
+    url: downloadUrl(file.repo, file.remote ?? file.name),
     dest: path.join(DIRS.models, model.id, file.name),
     expectedBytes: file.bytes,
     sha256: await expectedSha(file),

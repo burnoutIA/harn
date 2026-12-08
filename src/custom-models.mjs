@@ -5,6 +5,7 @@ import { profileFromMetadata, readGgufFile, readGgufMetadata } from './gguf.mjs'
 import { findLocalCopies } from './local-files.mjs';
 import { DIRS } from './paths.mjs';
 import { paramsOf } from './rating.mjs';
+import { getState } from './state.mjs';
 
 // Les modèles ajoutés depuis Hugging Face rejoignent le catalogue : même planification, même
 // banc, même affichage. Leur description vit dans data/custom-models.json.
@@ -194,6 +195,21 @@ export function buildEntry({ repo, quant, profile, mmproj = null, mtpDraft = nul
     profile: facts?.maxContext ? { ...profile, maxContext: facts.maxContext } : profile,
     engineOnly: engineOnly ?? undefined,
   };
+  // Un qwen4exp que Strata ne lit pas (Qwen4-35B-A3B : tokeniseur « qwen4 ») : llama.cpp. Ses fichiers : le tronc
+  // (couches denses et experts) puis la table engram, à part, qui reste en RAM (lue par simple recherche, rien
+  // à gagner sur la carte). Un tronc qui tient sur la carte avec ~3 Gio de marge y va en entier : R9700,
+  // UD-Q5_K_XL (25,9 Gio), 2026-12-05 : 80 tok/s sans brouillon, ~118 en code avec MTP 2, prompt 3 000 tok/s.
+  // Sinon (Q8_0, 35,6 Gio) seules les couches denses y vont, le cache d'experts du moteur prend le reste :
+  // 62-68 tok/s sans brouillon, prompt ~400-800.
+  if (!strata && profile.arch === 'qwen4exp' && profile.experts) {
+    const trunk = quant.files.length > 1 ? quant.files[0].bytes : bytes;
+    const vramGiB = (getState()?.hardware?.primary?.vramMiB ?? 0) / 1024;
+    const table = { hostTensors: ['per_layer_token_embd'] };
+    if (vramGiB && trunk / 1024 ** 3 + 3 <= vramGiB) {
+      return { ...entry, ...table, gpuWeightsGiB: +(trunk / 1024 ** 3).toFixed(1), needs: { ...entry.needs, ramGiB: Math.ceil((bytes - trunk) / 1024 ** 3) + 8 } };
+    }
+    return { ...entry, ...table, hostExperts: true, gpuWeightsGiB: +(trunk * 0.085 / 1024 ** 3).toFixed(1), needs: { vramGiB: 0, ramGiB: Math.ceil(weightsGiB) + 8 } };
+  }
   if (!strata) return entry;
   // Sous Strata : sa propre tête MTP et pas de vision pour l'instant ; les experts (les deux tiers
   // du fichier environ) vivent en RAM, la carte garde les plus demandés.

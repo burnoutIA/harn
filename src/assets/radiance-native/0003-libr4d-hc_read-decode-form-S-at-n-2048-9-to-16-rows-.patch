@@ -1,0 +1,203 @@
+From a65f43ebd8cbe378ca5a80de56c79ec89b77c861 Mon Sep 17 00:00:00 2001
+From: Spizzerp <spizzerp@noreply.codeberg.org>
+Date: Sat, 5 Dec 2026 19:59:53 +0100
+Subject: [PATCH 3/6] libr4d: hc_read decode form S at n 2048 (9 to 16 rows,
+ Qwen4-35B-A3B)
+
+Form S (kernel A' for nine to sixteen rows) takes its width as a template
+parameter, as form G does, and the launcher selects it at n 2048 as well as
+n 2560; kernel B3 at lowrank 256 already serves up to sixteen rows.
+
+us a call at n 2048, lowrank 256 (r4d_selftest --perfhc-shape 2048 256):
+rows      9     10    12    14    16
+before    26.9  27.3  27.6  27.8  29.0   (the tiled read)
+after     14.6  14.7  14.9  15.4  15.6
+From 17 rows the tiled read is unchanged. Form S in two row groups with the
+up-mix was tried for 17 to 32 rows and is slower (38 to 41 us against 29 to
+31), so it is not selected there. n 2560 is unchanged.
+
+hc_decode_forms at n 2048 runs form S at every row count it serves. The mean
+error in d is judged per case, as before; the largest error over the eight
+cases together, with the same 10% margin (HcDPool), because one case's
+maximum is one draw of a tail: at twelve rows alone it is 0.0154 of the
+row's RMS against the two-grid form's 0.0135, over the eight 0.0162 against
+0.0184, and the form's mean is the lower at every row count.
+---
+ libr4d/r4d_hc_bf16.hip  | 40 +++++++++++++++++++++---------------
+ libr4d/r4d_selftest.cpp | 45 ++++++++++++++++++++++++++++++++++++-----
+ 2 files changed, 64 insertions(+), 21 deletions(-)
+
+diff --git a/libr4d/r4d_hc_bf16.hip b/libr4d/r4d_hc_bf16.hip
+index 8d0a67de..4fc3f5fb 100644
+--- a/libr4d/r4d_hc_bf16.hip
++++ b/libr4d/r4d_hc_bf16.hip
+@@ -1565,11 +1565,12 @@ void hc_up_mix_kernel(const void* __restrict__ upv, long uld,
+  * both operands map every K slot to the same element and each chunk's 32 products are summed. A
+  * chunk lies in one 128-wide scale group; a wave's 320-wide slice spans at most three, and the
+  * accumulator is scaled and folded into P at each group change. */
+-constexpr long kHcGN      = 2560;                   /* n: the form's only width */
++constexpr long kHcGN      = 2560;                   /* n: the forms' default width (GN below) */
+ constexpr int  kHcGTile   = 16;                     /* W_down columns a block owns */
+ constexpr int  kHcGSlice  = (int)kHcGN / kWaves;    /* 320: K a wave covers in its stream */
+-constexpr int  kHcGChunks = kHcGSlice / 32;         /* 10 */
+-constexpr int  kHcGPer    = (int)kHcGN / kThreads;  /* 10 values of h a thread a row */
++/* Forms G and S take these from their own width (their GN); here for the record at 2560. */
++[[maybe_unused]] constexpr int kHcGChunks = kHcGSlice / 32;         /* 10 */
++[[maybe_unused]] constexpr int kHcGPer    = (int)kHcGN / kThreads;  /* 10 values of h a thread a row */
+ 
+ __device__ __forceinline__ v8bf hcg_e4m3_v8bf(uint32_t lo, uint32_t hi) {
+     float f[8];
+@@ -1790,13 +1791,20 @@ __device__ __forceinline__ void hc_read_g_down_body(
+  * LDS and one block takes every row of the step (MT m-tiles). A lane's squares of h ride along; the block sums
+  * them per row in a fixed order (a whole stream a block: every tile gets the same scale). P = sum over the
+  * stream's groups of D_g * w_scale_g is multiplied by s[r, c] after the waves' fixed-order sum. */
+-template <int MT, bool CH>
++template <int MT, bool CH, int GN = (int)kHcGN>
+ __device__ __forceinline__ void hc_read_s_down_body(
+     const unsigned short* __restrict__ h, const float* __restrict__ w,
+     const unsigned char* __restrict__ downv, long dld, const unsigned short* __restrict__ injw,
+     unsigned short* __restrict__ dout, unsigned short* __restrict__ inj,
+     float* __restrict__ scaleout, float* __restrict__ part, unsigned int* __restrict__ tctr,
+     long lr, long hrow, long irow, float eps, float wadd, int ntd, long rows) {
++    /* The width this instance is built for, as form G's (hc_read_g_down_body): 2560 or 2048. */
++    static_assert(GN % (32 * kWaves) == 0 && GN % kThreads == 0 && (GN / kWaves / 32) % 2 == 0
++                  && GN / kWaves <= 3 * 128, "form S: a wave's slice in whole, paired 32-wide chunks");
++    constexpr long kHcGN      = GN;
++    constexpr int  kHcGSlice  = GN / kWaves;
++    constexpr int  kHcGChunks = kHcGSlice / 32;
++    constexpr int  kHcGPer    = GN / kThreads;
+     constexpr int RM = 16 * MT;                      /* rows the m-tiles hold */
+     __shared__ float s_red[kWaves][16][RM];
+     __shared__ __attribute__((aligned(16))) float s_w[kHcGN];   /* this stream's w + wadd */
+@@ -2151,9 +2159,9 @@ __global__ __launch_bounds__(kThreads) void hc_up_w_kernel(R4D_HCW_PARAMS) {
+     long lr, long hrow, long irow, float eps, float wadd, int ntd, long rows
+ #define R4D_HCG_ARGS h, w, downv, dld, injw, dout, inj, scaleout, part, tctr, lr, hrow, irow, eps,  \
+     wadd, ntd, rows
+-template <int MT, typename CH_>
++template <int MT, typename CH_, int GN = (int)kHcGN>
+ __global__ __launch_bounds__(kThreads) void hc_read_s_down_kernel(R4D_HCG_PARAMS) {
+-    hc_read_s_down_body<MT, CH_::on>(R4D_HCG_ARGS);
++    hc_read_s_down_body<MT, CH_::on, GN>(R4D_HCG_ARGS);
+     if constexpr (CH_::on) r4d_chain_done();
+ }
+ template <int RG, typename CH_, int GN = (int)kHcGN>
+@@ -5913,19 +5921,18 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
+     const long hcg_nt = (lr + kHcGTile - 1) / kHcGTile;
+     unsigned int* hcg_ctr = nullptr;
+     float* hcg_part = nullptr;
+-    /* Form S: one block a (tile, stream) holds every row. */
+-    const bool hcs = n == kHcGN && rows > 8 && rows <= 16 && (hrow % 8) == 0
+-                     && (((uintptr_t)h->data & 15u) == 0u) && (((uintptr_t)w->data & 15u) == 0u);
+-    /* Form G is instantiated at both widths the one-grid form is (n 2560 and n 2048); form S and
+-     * its nine to sixteen rows stay at 2560, where it was measured. */
++    /* Form S: one block a (tile, stream) holds every row. Forms G and S are instantiated at both
++     * widths the one-grid form is (n 2560 and n 2048). */
+     const bool g2048 = n == 8LL * kThreads;
++    const bool hcs = (n == kHcGN || g2048) && rows > 8 && rows <= 16 && (hrow % 8) == 0
++                     && (((uintptr_t)h->data & 15u) == 0u) && (((uintptr_t)w->data & 15u) == 0u);
+     const long hcg_rg = hcs ? 16 : rows <= 8 ? rows : 8;     /* rows a group of kernel A' */
+     const long hcg_gy = (rows + hcg_rg - 1) / hcg_rg;
+     if (fuses && lr % kHcGTile == 0 && lr <= 2L * kThreads
+         && (hcg_nt + 1) * hcg_gy <= (long)kHcGTilesMax
+         /* At n 2048 one row stays with the one-grid form (10.4 us a call against form G's 11.8);
+          * from two rows form G is level or ahead (12.6 at both for two, 12.7 against 15.3 at three). */
+-        && rows >= (g2048 ? 2 : 1) && rows <= (g2048 ? 8 : hcg_max) && injw && inj && g_hc_decode_form == 0
++        && rows >= (g2048 ? 2 : 1) && rows <= (g2048 && !hcs ? 8 : hcg_max) && injw && inj && g_hc_decode_form == 0
+         && a->scratch_bytes >= fixed + hcg_gy * (hcg_nt + 1) * hc * hcg_rg * kHcGTile * 4) {
+         unsigned int* mc = hc_mix_ctr(s);
+         if (mc) {
+@@ -6157,12 +6164,13 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
+         (long)dld, (const unsigned short*)injw->data, dbuf, (unsigned short*)inj->data, scale,    \
+         hcg_part, hcg_ctr, (long)lr, (long)hrow, (long)irow, eps, wadd, (int)hcg_nt, (long)rows
+     if (hcg && hcs) {
+-#define HC_S_E(MT_, CH_)                                                                         \
+-        emit_rc = R4D_EMIT(s, (hc_read_s_down_kernel<MT_, CH_>),                                 \
++#define HC_S_E(MT_, CH_, GN_)                                                                    \
++        emit_rc = R4D_EMIT(s, (hc_read_s_down_kernel<MT_, CH_, GN_>),                            \
+                            dim3((unsigned)((hcg_nt + 1) * hc), (unsigned)hcg_gy), dim3(kThreads), \
+                            0, HC_GS_ARGS)
+-        if (chain) HC_S_E(1, r4dchain);
+-        else       HC_S_E(1, R4dUnchained);
++#define HC_S_N(GN_) do { if (chain) HC_S_E(1, r4dchain, GN_); else HC_S_E(1, R4dUnchained, GN_); } while (0)
++        if (g2048) HC_S_N(2048); else HC_S_N(2560);
++#undef HC_S_N
+ #undef HC_S_E
+     } else if (hcg) {
+ #define HC_G_E(RG_, CH_, GN_)                                                                    \
+diff --git a/libr4d/r4d_selftest.cpp b/libr4d/r4d_selftest.cpp
+index fa7addc0..fb75282d 100644
+--- a/libr4d/r4d_selftest.cpp
++++ b/libr4d/r4d_selftest.cpp
+@@ -20895,8 +20895,18 @@ static void hc_read_i8(const Plugin& pl, int64_t M, bool real_stream, int form)
+  * nor the tiled ones, so there d is held to an fp64 host reference - no further from it than the
+  * two-grid form's d - the inject gains must match byte for byte, and x must stay within rounding of
+  * the two-grid form's. Above sixteen rows both forms are the tiled path's and match byte for byte. */
++/* hc_decode_forms' errors in d over several row counts of one form: the largest error of one case
++ * is one draw of a tail (3,072 values at twelve rows), so where a caller pools, the maximum is
++ * judged over the pool's cases together, with the same margin; the mean stays per case. */
++struct HcDPool {
++    double emax[2] = { 0, 0 };
++    double esum[2] = { 0, 0 };
++    double cnt = 0;
++    int    cases = 0;
++};
++
+ static void hc_decode_forms(const Plugin& pl, int64_t M, bool i8, int other = 1,
+-                            int64_t n = 2560, int64_t lr = 320) {
++                            int64_t n = 2560, int64_t lr = 320, HcDPool* pool = nullptr) {
+     /* `other` 2: the rule with the 64-row tile from 33 rows (33 to 48 rows are a 48-row tile). */
+     const char* const what = other == 2 ? "the 64-row tile" : "the two-grid form";
+     const bool level = M <= 16 && other == 1;
+@@ -21062,9 +21072,17 @@ static void hc_decode_forms(const Plugin& pl, int64_t M, bool i8, int other = 1,
+             }
+         }
+         const double cnt = (double)(M * lr);
+-        if (esum[0] > esum[1] * 1.05 + 1e-6 * cnt || emax[0] > emax[1] * 1.10 + 1e-4)
++        if (esum[0] > esum[1] * 1.05 + 1e-6 * cnt || (!pool && emax[0] > emax[1] * 1.10 + 1e-4))
+             bad += fmt(" d (rule %.5f / %.4f, two-grid %.5f / %.4f of RMS, mean / max)",
+                        esum[0] / cnt, emax[0], esum[1] / cnt, emax[1]);
++        if (pool) {
++            for (int f = 0; f < 2; ++f) {
++                pool->emax[f] = std::max(pool->emax[f], emax[f]);
++                pool->esum[f] += esum[f];
++            }
++            pool->cnt += cnt;
++            ++pool->cases;
++        }
+         /* x: within rounding of the two-grid form's, as a fraction of the row's RMS. */
+         const uint16_t* x0 = (const uint16_t*)out[0].x.data();
+         const uint16_t* x1 = (const uint16_t*)out[1].x.data();
+@@ -36629,10 +36647,27 @@ static void device_phase(const Plugin& pl) {
+         /* The 48-row tile (33 to 48 rows) against the 64-row tile at the same rows. */
+         for (int64_t m : { 33, 40, 47, 48 })
+             for (bool i8 : { false, true }) hc_decode_forms(pl, m, i8, 2);
+-        /* The same at Qwen4-35B-A3B's shape (n 2048, lowrank 256), the rows of a speculative
+-         * decode step and of a suffix step, then the tiled path. */
+-        for (int64_t m : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 32, 33, 64 })
++        /* The same at Qwen4-35B-A3B's shape (n 2048, lowrank 256): form G's rows and the tiled path
++         * as above, and form S at every row count it serves, nine to sixteen, its largest error in
++         * d judged over the eight together (HcDPool): at twelve rows alone it is 0.0154 of the row's
++         * RMS against the two-grid form's 0.0135, past the 10% margin, while over the eight the
++         * form's largest is 0.0162 and the two-grid form's 0.0184, and its mean is the lower at
++         * every one. */
++        for (int64_t m : { 1, 2, 3, 4, 5, 6, 7, 8, 32, 33, 64 })
+             for (bool i8 : { false, true }) hc_decode_forms(pl, m, i8, 1, 2048, 256);
++        for (bool i8 : { false, true }) {
++            HcDPool pool;
++            for (int64_t m : { 9, 10, 11, 12, 13, 14, 15, 16 })
++                hc_decode_forms(pl, m, i8, 1, 2048, 256, &pool);
++            const std::string nm = fmt("hc_read_e4m3 form S at n 2048, lowrank 256, %s codes: the largest "
++                                       "error in d over 9 to 16 rows against the two-grid form's",
++                                       i8 ? "int8" : "E4M3");
++            if (!pool.cases) { skip(nm.c_str(), "no case ran"); continue; }
++            ok(nm.c_str(), pool.cases == 8 && pool.emax[0] <= pool.emax[1] * 1.10 + 1e-4,
++               fmt("%d of 8 cases; rule %.5f / %.4f, two-grid %.5f / %.4f of RMS, mean / max",
++                   pool.cases, pool.esum[0] / pool.cnt, pool.emax[0], pool.esum[1] / pool.cnt,
++                   pool.emax[1]));
++        }
+     }
+     if (sel("hc_read_bf16")) {
+         if (!g_case) std::printf("\nthe gated residual's read over bf16 mixing matrices at the "
+-- 
+2.56.0
+

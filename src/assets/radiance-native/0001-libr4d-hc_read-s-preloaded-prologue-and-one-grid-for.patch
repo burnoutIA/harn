@@ -1,0 +1,239 @@
+From 4ba26fa97b3d0499461c7ea18fe82d2e5470c45f Mon Sep 17 00:00:00 2001
+From: Spizzerp <spizzerp@noreply.codeberg.org>
+Date: Fri, 4 Dec 2026 14:15:13 +0100
+Subject: [PATCH 1/6] libr4d: hc_read's preloaded prologue and one-grid form at
+ n 2048 (Qwen4-35B-A3B)
+
+The launcher took the preloaded prologue and hc_read_fused_kernel only at n == 10 * kThreads
+(Flash-Next). Both are templates in n / kThreads, so they are instantiated at 8 as well: at
+n 2048, lowrank 256 the read of a one-to-seven-row decode step is one chained launch instead of
+two unchained ones. us a call, the launcher's rule before -> after (r4d_selftest --perfhc-shape
+2048 256 --perfhc M): 1 row 14.5 -> 10.4, 2 rows 12.6 after, 3 rows 17.9 -> 15.3, 4 rows 18.1
+after, 7 rows 22.5 after. At eight rows the tiled read stays (26.8 against 28.0 for the one-grid
+form), so this width keeps kDecMinRows; forms G, S and kernel B3 stay at n 2560.
+
+r4d_selftest: hc_decode_forms and --perfhc take the width and low rank (--perfhc-shape N LR), the
+decode-forms cases also run at 2048 / 256, and hc_decode_forms keeps one stream for all its
+calls: the fused forms' counters are four blocks a card keyed on the stream, so a stream a case
+left later cases comparing the unfused pair with itself.
+---
+ libr4d/r4d_hc_bf16.hip  | 28 +++++++++++++++++++---------
+ libr4d/r4d_selftest.cpp | 40 ++++++++++++++++++++++++++++------------
+ 2 files changed, 47 insertions(+), 21 deletions(-)
+
+diff --git a/libr4d/r4d_hc_bf16.hip b/libr4d/r4d_hc_bf16.hip
+index 28daf3a7..4b850a96 100644
+--- a/libr4d/r4d_hc_bf16.hip
++++ b/libr4d/r4d_hc_bf16.hip
+@@ -5891,7 +5891,9 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
+     bool fused = false;
+     /* The shape the fused kernel is built for keeps its rows per-row to kFusedMaxRows, under the
+      * two-grid pin too: the pinned pair is then the same bodies as the fused grid. */
+-    const bool fuses  = f8 && hc == 4 && n == 10LL * kThreads;
++    /* The preloaded prologue and the one-grid form are templates in n / kThreads (hc_read_a_body's
++     * PER): instantiated at 10 (Flash-Next, n 2560) and 8 (Qwen4-35B-A3B, n 2048). */
++    const bool fuses  = f8 && hc == 4 && (n == 10LL * kThreads || n == 8LL * kThreads);
+     /* Decode forms G (one to eight rows) and S (9..16) at Flash-Next's shape with the inject gains:
+      * kernel A' as (tile, stream) blocks, its partials after `fixed` and its tile counters behind the
+      * fused form's, then kernel B3. They take these rows from the fused grid and the tiled read. */
+@@ -5904,7 +5906,7 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
+                      && (((uintptr_t)h->data & 15u) == 0u) && (((uintptr_t)w->data & 15u) == 0u);
+     const long hcg_rg = hcs ? 16 : rows <= 8 ? rows : 8;     /* rows a group of kernel A' */
+     const long hcg_gy = (rows + hcg_rg - 1) / hcg_rg;
+-    if (fuses && lr % kHcGTile == 0 && lr <= 2L * kThreads
++    if (fuses && n == kHcGN && lr % kHcGTile == 0 && lr <= 2L * kThreads
+         && (hcg_nt + 1) * hcg_gy <= (long)kHcGTilesMax
+         && rows >= 1 && rows <= hcg_max && injw && inj && g_hc_decode_form == 0
+         && a->scratch_bytes >= fixed + hcg_gy * (hcg_nt + 1) * hc * hcg_rg * kHcGTile * 4) {
+@@ -5918,7 +5920,10 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
+     /* Kernel B3 for forms G and S at lr 320, a single row group; else the up-mix. */
+     const bool hcw = hcg && lr == 320 && rows <= 16 && (rows <= 8 || hcs) && (n % 128) == 0
+                      && (hrow % 2) == 0 && (xrow % 2) == 0;
+-    const bool tiled  = can_tile && !hcg && rows >= (fuses ? kFusedMaxRows + 1 : kDecMinRows);
++    /* At n 2048 the one-grid form has no form G beside it and the tiled read is ahead at eight
++     * rows (26.8 us a call against 28.0), so it keeps the tiled path's own threshold. */
++    const bool tiled  = can_tile && !hcg
++                        && rows >= (fuses && n == kHcGN ? kFusedMaxRows + 1 : kDecMinRows);
+     if (tiled) {
+         const int  rt   = hc_down_rt(rows);
+         /* The inject gains, if any, are hc more columns of the same GEMM. */
+@@ -6066,7 +6071,8 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
+     /* The preloaded prologue at the shape it is instantiated for (hc 4, n 2560), and
+      * there kernels A and B as one grid (hc_read_fused_kernel) when the row group is the whole
+      * step, the up-mix fuses (q's counters or none) and the per-stream counters exist. */
+-    const bool pre = f8 && hc == 4 && n == 10LL * kThreads && g_hc_decode_form != 1;
++    const bool pre = fuses && g_hc_decode_form != 1;
++    const bool per8 = n == 8LL * kThreads;
+     if (pre && !hcg) {
+         const long rgf = hc_up_rg(rows, lr);
+         const int       rpt = hc_up_rpt(true, (int)hc, n);
+@@ -6080,8 +6086,8 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
+             const unsigned na  = gxa * (unsigned)rows;
+             const unsigned gxb = (unsigned)(n / ipf);
+             const unsigned nbf_ = gxb;          /* one row group */
+-#define HC_FUSED_E(RG_, I8_, RPT_, CH_)                                                          \
+-            emit_rc = R4D_EMIT(s, (hc_read_fused_kernel<RG_, I8_, RPT_, 4, 10, CH_>),            \
++#define HC_FUSED_E(RG_, I8_, RPT_, PER_, CH_)                                                    \
++            emit_rc = R4D_EMIT(s, (hc_read_fused_kernel<RG_, I8_, RPT_, 4, PER_, CH_>),          \
+                 dim3(na + nbf_), dim3(kThreads), (unsigned)lds,                                  \
+                 (const unsigned short*)h->data, (const float*)w->data, (const void*)down->data,   \
+                 (long)dld, injw ? (const unsigned short*)injw->data : nullptr, dbuf,             \
+@@ -6092,9 +6098,11 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
+                 q ? fctr : nullptr, (long)rows, (long)n, (int)hc, (long)lr,        \
+                 (long)hrow, (long)xrow, (long)qrow, (long)srow, (long)rqrow, \
+                 (long)rsrow, wadd, fctr + kMaxMixCtr, na, gxa, gxb, nbf_)
++#define HC_FUSED_P(RG_, I8_, RPT_, PER_)                                                         \
++            do { if (chain) HC_FUSED_E(RG_, I8_, RPT_, PER_, r4dchain);                          \
++                 else       HC_FUSED_E(RG_, I8_, RPT_, PER_, R4dUnchained); } while (0)
+ #define HC_FUSED_K(RG_, I8_, RPT_)                                                               \
+-            do { if (chain) HC_FUSED_E(RG_, I8_, RPT_, r4dchain);                                \
+-                 else       HC_FUSED_E(RG_, I8_, RPT_, R4dUnchained); } while (0)
++            do { if (per8) HC_FUSED_P(RG_, I8_, RPT_, 8); else HC_FUSED_P(RG_, I8_, RPT_, 10); } while (0)
+ #define HC_FUSED_R(RG_, I8_)                                                                     \
+             do { if (rpt == 2) HC_FUSED_K(RG_, I8_, 2); else HC_FUSED_K(RG_, I8_, 1); } while (0)
+ #define HC_FUSED_CASE(RG_)                                                                       \
+@@ -6112,6 +6120,7 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
+ #undef HC_FUSED_CASE
+ #undef HC_FUSED_R
+ #undef HC_FUSED_K
++#undef HC_FUSED_P
+ #undef HC_FUSED_E
+             if (emit_rc != RAD_OK) return R4D_NO(RAD_E_DEVICE);
+             return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
+@@ -6157,7 +6166,8 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
+ #undef HC_G_E
+     } else if (g_hc_decode_form == 1)
+         emit_rc = f8 ? HC_READ_A(hc_read_a_2grid_kernel<true>) : HC_READ_A(hc_read_a_2grid_kernel<false>);
+-    else if (pre) emit_rc = HC_READ_A((hc_read_a_kernel<true, 4, 10>));
++    else if (pre) emit_rc = per8 ? HC_READ_A((hc_read_a_kernel<true, 4, 8>))
++                                 : HC_READ_A((hc_read_a_kernel<true, 4, 10>));
+     else          emit_rc = f8 ? HC_READ_A(hc_read_a_kernel<true>) : HC_READ_A(hc_read_a_kernel<false>);
+ #undef HC_READ_A
+ #undef HC_GS_ARGS
+diff --git a/libr4d/r4d_selftest.cpp b/libr4d/r4d_selftest.cpp
+index de391b8d..fa7addc0 100644
+--- a/libr4d/r4d_selftest.cpp
++++ b/libr4d/r4d_selftest.cpp
+@@ -20895,17 +20895,18 @@ static void hc_read_i8(const Plugin& pl, int64_t M, bool real_stream, int form)
+  * nor the tiled ones, so there d is held to an fp64 host reference - no further from it than the
+  * two-grid form's d - the inject gains must match byte for byte, and x must stay within rounding of
+  * the two-grid form's. Above sixteen rows both forms are the tiled path's and match byte for byte. */
+-static void hc_decode_forms(const Plugin& pl, int64_t M, bool i8, int other = 1) {
++static void hc_decode_forms(const Plugin& pl, int64_t M, bool i8, int other = 1,
++                            int64_t n = 2560, int64_t lr = 320) {
+     /* `other` 2: the rule with the 64-row tile from 33 rows (33 to 48 rows are a 48-row tile). */
+     const char* const what = other == 2 ? "the 64-row tile" : "the two-grid form";
+     const bool level = M <= 16 && other == 1;
+-    const std::string nm = fmt("hc_read_e4m3 decode kernels at M=%lld, %s codes: the rule %s %s",
+-                               (long long)M, i8 ? "int8" : "E4M3",
+-                               level ? "as exact as" : "byte-identical to", what);
++    const std::string nm = fmt("hc_read_e4m3 decode kernels at M=%lld, n %lld, lowrank %lld, %s codes: "
++                               "the rule %s %s", (long long)M, (long long)n, (long long)lr,
++                               i8 ? "int8" : "E4M3", level ? "as exact as" : "byte-identical to", what);
+     const RadKernelInfo* r = find(pl, "hc_read_e4m3");
+     if (!r) { skip(nm.c_str(), "row absent"); return; }
+     if (!pl.pin_hc_dec || !pl.record) { skip(nm.c_str(), "no r4d_hc_read_pin_decode"); return; }
+-    const int64_t n = 2560, hc = 4, lr = 320, HN = hc * n, grp = 128, nkb = n / grp;
++    const int64_t hc = 4, HN = hc * n, grp = 128, nkb = n / grp;
+     const int64_t dld = r4d_hc8::row_bytes(HN, r4d_hc8::down_group(HN));
+     const int64_t uld = r4d_hc8::row_bytes(lr, r4d_hc8::up_group(lr));
+     StXorShift64 rnd(0xD1B54A32D192ED03ull ^ (uint64_t)M);
+@@ -20939,8 +20940,11 @@ static void hc_decode_forms(const Plugin& pl, int64_t M, bool i8, int other = 1)
+         ok(nm.c_str(), false, "hipMalloc failed");
+         return;
+     }
+-    hipStream_t hs = nullptr;
+-    if (hipStreamCreate(&hs) != hipSuccess) { ok(nm.c_str(), false, "stream"); return; }
++    /* One stream for every call: the fused forms' counters are keyed on the stream and there are
++     * four blocks of them a card (hc_mix_ctr), so a stream a case would leave a later case's rule
++     * on the unfused pair, and the two forms on the same kernels. */
++    static hipStream_t hs = nullptr;
++    if (!hs && hipStreamCreate(&hs) != hipSuccess) { hs = nullptr; ok(nm.c_str(), false, "stream"); return; }
+     const uint32_t qdt = i8 ? (uint32_t)RAD_I8 : (uint32_t)RAD_F8E4M3;
+     std::vector<RadTensor> ts = { T(d_h,  RAD_BF16,   { M, HN }), T(d_w,  RAD_F32,    { HN }),
+         T(d_dn, RAD_F8E4M3, { lr, HN }), T(d_up, RAD_F8E4M3, { HN, lr }),
+@@ -20966,7 +20970,6 @@ static void hc_decode_forms(const Plugin& pl, int64_t M, bool i8, int other = 1)
+         if (rc != RAD_OK || st_stream_sync(hs) != hipSuccess) {
+             ok(nm.c_str(), false, fmt("%s rc=%d", form ? what : "the rule", rc));
+             pl.pin_hc_dec(0);
+-            (void)hipStreamDestroy(hs);
+             return;
+         }
+         out[form].fns.assign(fns, fns + (nd < 16 ? nd : 16));
+@@ -20981,7 +20984,6 @@ static void hc_decode_forms(const Plugin& pl, int64_t M, bool i8, int other = 1)
+         }
+     }
+     pl.pin_hc_dec(0);
+-    (void)hipStreamDestroy(hs);
+     int64_t nz = 0;
+     for (uint8_t v : out[0].q) nz += v != 0;
+     const bool distinct = out[0].fns != out[1].fns;
+@@ -21514,12 +21516,13 @@ static void mtp_enter_check(const Plugin& pl, int64_t M, bool f8, bool flat, int
+  *
+  * `f8` picks hc_read_e4m3, or hc_read_bf16 over bf16 mixing matrices; at bf16, PF2's prologue
+  * copies mix_down instead of decoding it, and its up product reads the stored mix_up. */
+-static void hc_prefill(const Plugin& pl, int64_t M, int iters, bool timed, bool f8 = true) {
++static void hc_prefill(const Plugin& pl, int64_t M, int iters, bool timed, bool f8 = true,
++                       int64_t n = 2560, int64_t lr = 320) {
+     if (iters <= 0) iters = 20;
+     const char* const rn = f8 ? "hc_read_e4m3" : "hc_read_bf16";
+     const RadKernelInfo* r = find(pl, rn);
+     if (!r) { skip(fmt("%s prefill forms", rn).c_str(), "row absent"); return; }
+-    const int64_t n = 2560, hc = 4, lr = 320, HN = hc * n, grp = 128;
++    const int64_t hc = 4, HN = hc * n, grp = 128;
+     const int64_t dld = r4d_hc8::row_bytes(HN, r4d_hc8::down_group(HN));
+     const int64_t uld = r4d_hc8::row_bytes(lr, r4d_hc8::up_group(lr));
+     StXorShift64 rnd(0x2545F4914F6CDD1Dull ^ (uint64_t)M);
+@@ -36626,6 +36629,10 @@ static void device_phase(const Plugin& pl) {
+         /* The 48-row tile (33 to 48 rows) against the 64-row tile at the same rows. */
+         for (int64_t m : { 33, 40, 47, 48 })
+             for (bool i8 : { false, true }) hc_decode_forms(pl, m, i8, 2);
++        /* The same at Qwen4-35B-A3B's shape (n 2048, lowrank 256), the rows of a speculative
++         * decode step and of a suffix step, then the tiled path. */
++        for (int64_t m : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 32, 33, 64 })
++            for (bool i8 : { false, true }) hc_decode_forms(pl, m, i8, 1, 2048, 256);
+     }
+     if (sel("hc_read_bf16")) {
+         if (!g_case) std::printf("\nthe gated residual's read over bf16 mixing matrices at the "
+@@ -37235,6 +37242,8 @@ static void usage(void) {
+                 "             bf16 matrices, each launch on its own copy of both.\n"
+                 "  --perfgqchain [iters]:  the gated decode attention at four ranks (ghq, gqa 6, i6r),\n"
+                 "             plain against chained launches (R4D_ATTN_GQ_CHAIN), 1-16 sequences of 5.\n"
++                "  --perfhc-shape N LR:  the width and low rank --perfhc runs at (default 2560 320;\n"
++                "             Qwen4-35B-A3B is 2048 256). Give it before --perfhc.\n"
+                 "  --perfhc M [iters]:  hc_read_e4m3 at Qwen3.8-Flash-Next's shape and M rows, every\n"
+                 "             prefill-tile form that serves M (the wide kernels at the wide tile,\n"
+                 "             PF2 from M=512) compared byte for byte and timed as one op each,\n"
+@@ -37386,6 +37395,7 @@ int main(int argc, char** argv) {
+     long long hc_m = 0;
+     int hc_it = 20;
+     int gqc_it = 0;                           /* --perfgqchain */
++    long long hc_n = 2560, hc_lr = 320;       /* --perfhc-shape */
+     long long mtp_m = 0;
+     int mtp_it = 300;
+     long long moe_m = 0, moe_e = 512, moe_k = 10, hy_m = 0, moeq_m = 0, moeq_draw = 0, moeq_rot = 1;
+@@ -37636,6 +37646,11 @@ int main(int argc, char** argv) {
+             mtp_m = std::strtoll(argv[++i], nullptr, 0); opt_int(i, mtp_it);
+         } else if (!std::strcmp(argv[i], "--perfgqchain")) {
+             gqc_it = 200; opt_int(i, gqc_it);
++        } else if (!std::strcmp(argv[i], "--perfhc-shape")) {
++            /* --perfhc at another width and low rank (Qwen4-35B-A3B: 2048 256). */
++            if (i + 2 >= argc) { usage(); return 2; }
++            hc_n = std::strtoll(argv[++i], nullptr, 0);
++            hc_lr = std::strtoll(argv[++i], nullptr, 0);
+         } else if (!std::strcmp(argv[i], "--perfhc")) {
+             if (i + 1 >= argc) { usage(); return 2; }
+             hc_m = std::strtoll(argv[++i], nullptr, 0); opt_int(i, hc_it);
+@@ -37763,7 +37778,8 @@ int main(int argc, char** argv) {
+         for (int f8 = 1; f8 >= 0; --f8) mtp_enter_check(pl, mtp_m, f8 != 0, false, mtp_it);
+     }, 0);
+     RUN_PERF_MODE(gqc_it > 0, "gated attention chain timing", { perf_gq_chain(pl, gqc_it); dfree_all(); }, 0);
+-    RUN_PERF_MODE(hc_m, "gated residual read timing", { hc_prefill(pl, hc_m, hc_it, true); dfree_all(); }, 0);
++    RUN_PERF_MODE(hc_m, "gated residual read timing",
++                  { hc_prefill(pl, hc_m, hc_it, true, true, hc_n, hc_lr); dfree_all(); }, 0);
+     RUN_PERF_MODE(lo_pat, "runtime LoRA timing",
+                   { lora_perf(pl, lo_m, lo_k, lo_n, lo_r, lo_s, lo_pat, lo_it, lo_fp8, lo_ydt); dfree_all(); }, 0);
+     RUN_PERF_MODE(hy_m, "HYV3 expert GEMM timing", { hyv3_moe_perf(pl, hy_m, hy_it); dfree_all(); },
+-- 
+2.56.0
+

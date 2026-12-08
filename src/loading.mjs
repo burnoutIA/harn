@@ -40,11 +40,31 @@ export const STRATA_INKLING_ARMS = {
   plain: { context: 131072, drafting: 'off', strataInklingArm: '128k · sans brouillon · Strata' },
   dspark: { context: 131072, drafting: 'dspark', strataInklingArm: '128k · DSpark · Strata' },
 };
-// Radiance natif (radiance-native) : DSpark 7 sur fenêtre adaptative, ou sans brouillon. 150k par
-// conversation (choix de l'utilisateur, 2026-11-26), quatre conversations, cache KV int8.
+// Radiance natif (radiance-native), Inkling 2 Mini : le brouillon DFlash2 du conteneur (sept tokens, fenêtre
+// adaptative), ou sans brouillon. 150k par conversation (choix de l'utilisateur, 2026-11-26), quatre
+// conversations, cache KV int8. (DSpark, servi par la PR Tangenius/radiance#1, ne l'est plus par la 2.5.0.)
 export const RADIANCE_NATIVE_ARMS = {
-  dspark: { context: 153600, drafting: 'dspark', radianceNativeArm: '150k · DSpark 7 · Radiance' },
+  dflash2: { context: 153600, drafting: 'dflash2', radianceNativeArm: '150k · DFlash2 adaptatif · Radiance' },
   plain: { context: 153600, drafting: 'off', radianceNativeArm: '150k · sans brouillon · Radiance' },
+};
+// Qwen4-35B-A3B (conteneur IQ4R-V4 + DFlash2 de davetha) : 200k par conversation, quatre conversations
+// (28,6 Gio sur une R9700). Les deux façons de brouillonner du run.sh de Spizzerp :
+// - copies : DFlash2 à son bloc de 8 sous une fenêtre de 16, et la recherche de copies dans la conversation
+//   quand le brouillon est d'accord sur le premier token (correctifs 0004-0006) : modifications de fichiers
+//   625 contre 458 tok/s, retravail derrière 29k de code 582 contre 332 ;
+// - DFlash2 adaptatif seul : ~2 % de mieux sur du code neuf (373 contre 365, température 0).
+export const RADIANCE_QWEN4_ARMS = {
+  copies: { context: 200000, drafting: 'dflash2-copies', radianceNativeArm: '200k · DFlash2 + copies · Radiance' },
+  dflash2: { context: 200000, drafting: 'dflash2', radianceNativeArm: '200k · DFlash2 adaptatif · Radiance' },
+};
+// Les réglages d'une fiche Radiance : ceux d'Inkling par défaut.
+export const radianceArmsOf = (model) => (model.radianceArms === 'qwen4' ? RADIANCE_QWEN4_ARMS : RADIANCE_NATIVE_ARMS);
+// Les lignes YAML de chaque façon de brouillonner.
+const RADIANCE_DRAFTING = {
+  off: ['    num-speculative-tokens: 0'],
+  dspark: ['    num-speculative-tokens: 7', '    draft-window: adaptive'],
+  dflash2: ['    draft-window: adaptive'],
+  'dflash2-copies': ['    num-speculative-tokens: 15', '    draft-window: adaptive', '    draft-short-from: 1', '    draft-hybrid: on', '    draft-hybrid-agree: 1', '    checkpoint-draft-window: true'],
 };
 // Le moteur sur mesure de LFM3 : un seul réglage, 131k en KV f16 (5,8 Gio sur la carte).
 export const LFM3_TUNING = { context: 131072, kv: 'f16', lfm3Arm: '128k · KV f16 · moteur sur mesure' };
@@ -62,14 +82,12 @@ const QAT_DROPPED = ['LM_HEAD_PRUNE', 'LM_HEAD_PRUNE_REQUIRE', 'LM_HEAD_PRUNE_DS
 const withArgs = (extra) => `import os, serve; _exec = os.execvpe; os.execvpe = lambda f, a, e: _exec(f, a + ${JSON.stringify(extra)}, e); serve.main()`;
 // Le serveur de Radiance lit une configuration YAML, écrite ici à chaque lancement pour ce modèle et
 // ce réglage. Sa clé : RADIANCE_API_KEY, que la configuration nomme (api-key-env) sans la contenir.
-// Les deux variables RADIANCE_REL_* sont celles de la PR Tangenius/radiance#1 : la vérification d'une
-// conversation seule passe par la bande compacte (95k : 103 → 135 tok/s sur une R9700).
 // L'échantillonnage de la fiche devient le défaut des requêtes qui n'en donnent pas.
 function radianceNativeRecipe(model, tuning, state) {
   const runtime = state.runtimes['radiance-native'];
   if (!runtime) throw new Error('Radiance n’est pas installé');
   const endpoint = `http://127.0.0.1:${PORTS.radianceNative}`;
-  const arm = { ...RADIANCE_NATIVE_ARMS.dspark, ...tuning };
+  const arm = { ...Object.values(radianceArmsOf(model))[0], ...tuning };
   const file = state.models[model.id]?.paths?.[model.files[0].name] ?? path.join(DIRS.models, model.id, model.files[0].name);
   const s = model.sampling;
   const yaml = [
@@ -77,7 +95,7 @@ function radianceNativeRecipe(model, tuning, state) {
     'server:', '  host: "127.0.0.1"', `  port: ${PORTS.radianceNative}`, '  api-key-env: RADIANCE_API_KEY', '  kernels: libr4d',
     'memory:', `  gpu-headroom-mib: ${HEADROOM_MIN_MIB}`,
     'models:', `  ${model.id}:`, `    model: ${JSON.stringify(file)}`, '    tp: 1', '    kv-cache-dtype: i8', `    max-model-len: ${arm.context}`, '    max-num-seqs: 4',
-    `    num-speculative-tokens: ${arm.drafting === 'off' ? 0 : 7}`, ...(arm.drafting === 'off' ? [] : ['    draft-window: adaptive']),
+    ...(RADIANCE_DRAFTING[arm.drafting] ?? RADIANCE_DRAFTING.off),
     `    temp: ${s.temperature}`, `    top-p: ${s.top_p}`, `    top-k: ${s.top_k}`, `    min-p: ${s.min_p}`, '',
   ].join('\n');
   const configFile = path.join(runtime.dir, 'configs', `${model.id}-${arm.drafting}.yaml`);
@@ -89,7 +107,7 @@ function radianceNativeRecipe(model, tuning, state) {
     command: runtime.exe,
     args: ['--config', configFile],
     cwd: runtime.dir,
-    env: { RADIANCE_HOME: runtime.home, RADIANCE_API_KEY: engineKey(), RADIANCE_REL_COMPACT_MIN: '1', RADIANCE_REL_VARIANT: '2' },
+    env: { RADIANCE_HOME: runtime.home, RADIANCE_API_KEY: engineKey() },
     endpoint,
     health: `${endpoint}/health`,
     context: arm.context,
@@ -157,7 +175,7 @@ export function startingTuning(model, hardware) {
   if (model.engine === 'ink2') return INK2_ARMS.plain;
   if (model.engine === 'lfm3') return LFM3_TUNING;
   if (model.engine === 'strata-inkling') return STRATA_INKLING_ARMS.plain;
-  if (model.engine === 'radiance-native') return RADIANCE_NATIVE_ARMS.dspark;
+  if (model.engine === 'radiance-native') return Object.values(radianceArmsOf(model))[0];
   if (model.engine === 'gemma-challenge') return GEMMA_CHALLENGE_TUNING[model.challengeStack];
   const verdict = assess(model, hardware);
   const tuning = defaultTuning(model, verdict.context, hardware, verdict.kv === 'int8' ? 'q8_0' : verdict.kv);

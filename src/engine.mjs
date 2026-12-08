@@ -105,9 +105,19 @@ export function llamaArgs(model, files, tuning, hardware) {
   ];
   // Les options propres au moteur, écrites dans sa fiche.
   if (tuning.fork) args.push(...(engineSheet(tuning.fork)?.args ?? []));
-  if (gpu && layersOf(tuning) === 'auto') args.push('-ngl', 'auto', '--fit', 'on', '--fit-target', String(tuning.fitTargetMiB), '-fa', tuning.fa ?? 'on');
+  // Experts en RAM (custom-models.mjs, hostExperts) : toutes les couches sur la carte sauf les experts
+  // et les tables nommées (hostTensors : l'engram de Qwen4, 20 Gio lus par simple recherche). Le fork
+  // RDNA Boosts garde en cache sur la carte les experts les plus lus, dans la VRAM restante.
+  // R9700, Qwen4-35B-A3B Q8_0 (2026-12-04) : cache touché à 98,9 %, 68 tok/s sans brouillon, 90 en code
+  // avec MTP 3 ; garder 6 couches d'experts sur la carte prive le cache de place et ne gagne rien.
+  if (gpu && model.hostExperts) {
+    args.push('-ngl', '999', '--fit', 'off', '-fa', tuning.fa ?? 'on', '--cpu-moe');
+    for (const name of model.hostTensors ?? []) args.push('-ot', `${name}=CPU`);
+  } else if (gpu && layersOf(tuning) === 'auto') args.push('-ngl', 'auto', '--fit', 'on', '--fit-target', String(tuning.fitTargetMiB), '-fa', tuning.fa ?? 'on');
   else if (gpu) args.push('-ngl', '999', '--fit', 'off', '-fa', tuning.fa ?? 'on');
   else args.push('-ngl', '0');
+  // Les tables gardées en RAM même quand tout le reste est sur la carte (l'engram de Qwen4 en UD-Q5_K_XL).
+  if (gpu && !model.hostExperts) for (const name of model.hostTensors ?? []) args.push('-ot', `${name}=CPU`);
   // GGUF qui annonce une couche d'anticipation (MTP) absente du fichier : on corrige la métadonnée
   // au chargement, le modèle tourne sur ses couches réelles, sans anticipation.
   if (tuning.noNextn && model.profile?.arch) args.push('--override-kv', `${model.profile.arch}.nextn_predict_layers=int:0`);

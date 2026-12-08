@@ -3,6 +3,7 @@ import path from 'node:path';
 import { requestApproval } from './approvals.mjs';
 import { imagePathsInUse } from './images.mjs';
 import { DIRS } from './paths.mjs';
+import { MODELS } from './catalog.mjs';
 import { bus, getState, update } from './state.mjs';
 import { voicePathsInUse } from './voice.mjs';
 
@@ -18,6 +19,11 @@ function inUse() {
   const keep = [path.join(DIRS.models, 'strata-data')];
   for (const [id, entry] of Object.entries(state.models ?? {})) {
     keep.push(path.join(DIRS.models, id), ...Object.values(entry.paths ?? {}));
+  }
+  // Les fichiers qu'une fiche du catalogue déclare, posés dans son dossier avant l'installation (un
+  // modèle téléchargé à la main, que l'installation reprendra sans le retélécharger) : ils servent aussi.
+  for (const model of MODELS) {
+    for (const file of [...(model.files ?? []), model.mmproj, model.mtpDraft].filter(Boolean)) keep.push(path.join(DIRS.models, model.id, file.name));
   }
   keep.push(...imagePathsInUse(), ...voicePathsInUse());
   return keep.map((p) => path.resolve(p));

@@ -1,0 +1,67 @@
+From 4901d3d88e88239247d0a1868ee3b2e71afb387d Mon Sep 17 00:00:00 2001
+From: Spizzerp <spizzerp@noreply.codeberg.org>
+Date: Sat, 5 Dec 2026 17:11:27 +0100
+Subject: [PATCH 5/6] gdn_q: the conv + recurrent fold on the steps that fit,
+ under a deeper window (qwen4exp)
+
+With a speculative window past eight rows a deployment kept the pair
+(gdn_conv_update, gdn_recurrent_update and the quantiser, three launches a
+layer) on every step, also the steps of eight rows or fewer, which are most
+of them when the wide rows are taken only by prompt lookup. The fold's
+launcher already serves a deeper conv cache on steps whose q_len fits its
+register window. GdnQ::Config::fold_deep declares the fold there too and
+step() issues it per step by the longest decode query, as before; qwen4exp
+sets it. Per-op profile at --num-speculative-tokens 15: 0.85 ms a step in one
+launch a layer against 1.16 ms in three.
+---
+ arch/common/rad_block_gdn_q.h      | 11 +++++++++--
+ arch/qwen4exp_fp8/qwen4exp_fp8.cpp |  4 ++++
+ 2 files changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/arch/common/rad_block_gdn_q.h b/arch/common/rad_block_gdn_q.h
+index 312bd206..d07e6189 100644
+--- a/arch/common/rad_block_gdn_q.h
++++ b/arch/common/rad_block_gdn_q.h
+@@ -51,6 +51,12 @@ struct GdnQ {
+         int64_t n_head_v   = 0;
+         int64_t head_v     = 0;
+         int64_t conv_width = 4;
++        /* The conv + recurrent fold also under a speculative window deeper than its eight
++         * register rows: declared, and issued for the steps whose longest decode query fits
++         * (step()), the pair for the rest. The fold's launcher takes the deeper conv cache as it
++         * is (it reads the history at the accepted offset and rewrites the same slots as
++         * gdn_conv_update). Off: such a deployment keeps the pair on every step. */
++        bool    fold_deep = false;
+         int64_t chunk      = 64;
+         /* The output gate's activation, a per-checkpoint property: `RMSNormGated` defaults to
+          * silu (every Qwen3.5/3.6 release), while Qwen4-Exp sets `output_gate_type: "sigmoid"`.
+@@ -474,8 +480,9 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
+             RAD_ARCH_TRY(rad_op_writes(b, op_cr, oq, 2));
+         }
+         /* The fold's window is the conv cache's depth, conv_width - 2 + 1 + max_spec, which
+-         * its kernel holds in registers: a deployment drafting deeper keeps the pair. */
+-        if (op_cr && g.max_spec + 1 <= hi) cr_rows = hi;
++         * its kernel holds in registers: a deployment drafting deeper keeps the pair, or with
++         * Config::fold_deep takes the fold on the steps that fit (qd <= cr_rows in step()). */
++        if (op_cr && (g.max_spec + 1 <= hi || cfg.fold_deep)) cr_rows = hi;
+     }
+     if (tree && g.max_spec > 0) {
+         /* The chain fold's codes and `group` (cr_codes above): the rotated form where the chain's
+diff --git a/arch/qwen4exp_fp8/qwen4exp_fp8.cpp b/arch/qwen4exp_fp8/qwen4exp_fp8.cpp
+index 318bb0a2..80fd3bd1 100644
+--- a/arch/qwen4exp_fp8/qwen4exp_fp8.cpp
++++ b/arch/qwen4exp_fp8/qwen4exp_fp8.cpp
+@@ -612,6 +612,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+         gc.head_k     = meta_int2(meta, "qwen4exp.ssm.key_head_dim",   "linear_key_head_dim",   0);
+         gc.head_v     = meta_int2(meta, "qwen4exp.ssm.value_head_dim", "linear_value_head_dim", 0);
+         gc.conv_width = meta_int2(meta, "qwen4exp.ssm.conv_kernel",    "linear_conv_kernel_dim", 0);
++        /* A window past eight rows (DFlash2's short block under --num-speculative-tokens 15, with
++         * prompt lookup taking the wide rows) still has most of its steps at eight rows or fewer:
++         * those keep the delta net's one-launch update. */
++        gc.fold_deep  = true;
+         gc.chunk      = 64;
+         /* `output_gate_type` is a checkpoint property: Qwen3.5/3.6 leave it unset and mean silu,
+          * Qwen4-Exp states "sigmoid". libr4d's gated norm has both. */
+-- 
+2.56.0
+

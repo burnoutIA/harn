@@ -1,0 +1,215 @@
+From 373d701a69e203f5f7d1cc0291140170bc8fbcdf Mon Sep 17 00:00:00 2001
+From: Spizzerp <spizzerp@noreply.codeberg.org>
+Date: Fri, 4 Dec 2026 14:25:43 +0100
+Subject: [PATCH 2/6] libr4d: hc_read decode form G and kernel B3 at n 2048,
+ lowrank 256 (Qwen4-35B-A3B)
+
+Form G (kernel A' as (16-column tile, stream) blocks holding every row of the step) hard-coded
+Flash-Next's width, and kernel B3 its low rank of 320. Both are parametric in them: a wave's
+slice of K is n / 8 in 32-wide chunks (ten at 2560, eight at 2048, spanning two or three scale
+groups), a quarter of W_up is lr / 4 codes in 16-code steps (five at 320, four at 256). The
+width and the low rank become template parameters with the old values as defaults; the 2560 /
+320 instances are the same code as before.
+
+The launcher takes form G with B3 at n 2048 from two to eight rows; one row keeps the one-grid
+form, nine rows and up the tiled read (form S is not instantiated at this width). us a call at
+n 2048, lowrank 256, r4d_selftest --perfhc-shape 2048 256 --perfhc M, 2.4.1's path -> this:
+
+    rows     1      2      3      4      5      6      7      8
+    before  14.5    -     17.9    -      -      -      -     26.8
+    now     10.5   13.3   12.6   12.9   13.1   13.6   15.3   15.9
+
+n 2560 is unchanged (14.6 / 16.8 / 19.8 at 1 / 3 / 8 rows). hc_decode_forms holds the new
+instances to the two-grid form and the fp64 reference at every row count from 1 to 16, both
+code types (107 of 107 cases of hc_read_e4m3, three runs).
+---
+ libr4d/r4d_hc_bf16.hip | 67 ++++++++++++++++++++++++++++--------------
+ 1 file changed, 45 insertions(+), 22 deletions(-)
+
+diff --git a/libr4d/r4d_hc_bf16.hip b/libr4d/r4d_hc_bf16.hip
+index 4b850a96..8d0a67de 100644
+--- a/libr4d/r4d_hc_bf16.hip
++++ b/libr4d/r4d_hc_bf16.hip
+@@ -1587,13 +1587,22 @@ __device__ __forceinline__ v8bf hcg_v8bf(uint32_t a, uint32_t b, uint32_t c, uin
+     return r.v;
+ }
+ 
+-template <int RG, bool CH>
++template <int RG, bool CH, int GN = (int)kHcGN>
+ __device__ __forceinline__ void hc_read_g_down_body(
+     const unsigned short* __restrict__ h, const float* __restrict__ w,
+     const unsigned char* __restrict__ downv, long dld, const unsigned short* __restrict__ injw,
+     unsigned short* __restrict__ dout, unsigned short* __restrict__ inj,
+     float* __restrict__ scaleout, float* __restrict__ part, unsigned int* __restrict__ tctr,
+     long lr, long hrow, long irow, float eps, float wadd, int ntd, long rows) {
++    /* The width this instance is built for: the form's own constants, at GN. A wave's slice is
++     * GN / 8 of K (320 at 2560, 256 at 2048), in 32-wide chunks, and spans at most three 128-wide
++     * scale groups at either width (exactly two at 2048). */
++    static_assert(GN % (32 * kWaves) == 0 && GN % kThreads == 0 && (GN / kWaves / 32) % 2 == 0
++                  && GN / kWaves <= 3 * 128, "form G: a wave's slice in whole, paired 32-wide chunks");
++    constexpr long kHcGN      = GN;
++    constexpr int  kHcGSlice  = GN / kWaves;
++    constexpr int  kHcGChunks = kHcGSlice / 32;
++    constexpr int  kHcGPer    = GN / kThreads;
+     extern __shared__ __attribute__((aligned(16))) unsigned short sN[];   /* [RG][kHcGN] */
+     __shared__ float s_red[kWaves][16][16];
+     __shared__ float s_part[kWaves][RG];
+@@ -1980,7 +1989,7 @@ __device__ __forceinline__ void hc_read_s_down_body(
+  * channels 32b + 4w .. + 3 (16 W_up rows). RG: the step's rows (1..16). W_up and its scales load
+  * before the chain wait. */
+ constexpr int kHcBCh = 32;                         /* channels a block */
+-template <int RG, bool CH, bool I8>
++template <int RG, bool CH, bool I8, int LR = 320>
+ __device__ __forceinline__ void hc_up_w_body(
+     const unsigned char* __restrict__ upv, long uld, const unsigned short* __restrict__ dbuf,
+     const unsigned short* __restrict__ h, const float* __restrict__ w, const float* __restrict__ scalein,
+@@ -1989,7 +1998,10 @@ __device__ __forceinline__ void hc_up_w_body(
+     long rows, long n, long lr, long hrow, long xrow, long qrow, long srow, long rqrow, long rsrow,
+     float wadd) {
+     constexpr int hc = 4;
+-    constexpr int kLr = 320, kQ = kLr / 4, kStepsQ = kQ / 16;              /* 80 codes, 5 steps a quarter */
++    /* 320: 80 codes and 5 steps a quarter; 256 (Qwen4-35B-A3B): 64 and 4. A lane half takes half
++     * a quarter, kQ / 2 codes in 8-byte steps. */
++    static_assert(LR % 64 == 0 && LR <= 2 * kThreads, "kernel B3: a quarter of the low rank in whole 16-code steps");
++    constexpr int kLr = LR, kQ = kLr / 4, kStepsQ = kQ / 16;
+     __shared__ __attribute__((aligned(16))) unsigned short sd[RG * kLr];  /* d [RG][lr] */
+     __shared__ float s_usc[kWaves][16][4];
+     __shared__ unsigned s_arrived;
+@@ -2004,7 +2016,7 @@ __device__ __forceinline__ void hc_up_w_body(
+ #pragma unroll
+     for (int qq = 0; qq < 4; ++qq)
+ #pragma unroll
+-        for (int st = 0; st < kStepsQ; ++st) wc[qq][st] = *(const uint2*)(wr + qq * kQ + 40 * hh + 8 * st);
++        for (int st = 0; st < kStepsQ; ++st) wc[qq][st] = *(const uint2*)(wr + qq * kQ + (kQ / 2) * hh + 8 * st);
+     if (hh == 0) {
+ #pragma unroll
+         for (int qq = 0; qq < 4; ++qq) s_usc[wave][col][qq] = ((const float*)(wr + kLr))[qq];
+@@ -2052,7 +2064,7 @@ __device__ __forceinline__ void hc_up_w_body(
+     float U[8];
+ #pragma unroll
+     for (int e = 0; e < 8; ++e) U[e] = 0.0f;
+-    const unsigned short* dr = sd + (long)rr * kLr + 40 * hh;
++    const unsigned short* dr = sd + (long)rr * kLr + (kQ / 2) * hh;
+ #pragma unroll
+     for (int qq = 0; qq < 4; ++qq) {
+         v8f D = {};
+@@ -2123,9 +2135,9 @@ __device__ __forceinline__ void hc_up_w_body(
+ #define R4D_HCW_ARGS upv, uld, dbuf, h, w, scalein, x, q, qs, rq, rqs, ctr, rows, n, lr, hrow, xrow, \
+     qrow, srow, rqrow, rsrow, wadd
+ /* The chained forms (r4dchain) wait inside the body, after the constant loads. */
+-template <int RG, bool I8, typename CH_>
++template <int RG, bool I8, typename CH_, int LR = 320>
+ __global__ __launch_bounds__(kThreads) void hc_up_w_kernel(R4D_HCW_PARAMS) {
+-    hc_up_w_body<RG, CH_::on, I8>(R4D_HCW_ARGS);
++    hc_up_w_body<RG, CH_::on, I8, LR>(R4D_HCW_ARGS);
+     if constexpr (CH_::on) r4d_chain_done();
+ }
+ #undef R4D_HCW_ARGS
+@@ -2144,9 +2156,9 @@ __global__ __launch_bounds__(kThreads) void hc_read_s_down_kernel(R4D_HCG_PARAMS
+     hc_read_s_down_body<MT, CH_::on>(R4D_HCG_ARGS);
+     if constexpr (CH_::on) r4d_chain_done();
+ }
+-template <int RG, typename CH_>
++template <int RG, typename CH_, int GN = (int)kHcGN>
+ __global__ __launch_bounds__(kThreads) void hc_read_g_down_kernel(R4D_HCG_PARAMS) {
+-    hc_read_g_down_body<RG, CH_::on>(R4D_HCG_ARGS);
++    hc_read_g_down_body<RG, CH_::on, GN>(R4D_HCG_ARGS);
+     if constexpr (CH_::on) r4d_chain_done();
+ }
+ #undef R4D_HCG_ARGS
+@@ -5902,13 +5914,18 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
+     unsigned int* hcg_ctr = nullptr;
+     float* hcg_part = nullptr;
+     /* Form S: one block a (tile, stream) holds every row. */
+-    const bool hcs = rows > 8 && rows <= 16 && (hrow % 8) == 0
++    const bool hcs = n == kHcGN && rows > 8 && rows <= 16 && (hrow % 8) == 0
+                      && (((uintptr_t)h->data & 15u) == 0u) && (((uintptr_t)w->data & 15u) == 0u);
++    /* Form G is instantiated at both widths the one-grid form is (n 2560 and n 2048); form S and
++     * its nine to sixteen rows stay at 2560, where it was measured. */
++    const bool g2048 = n == 8LL * kThreads;
+     const long hcg_rg = hcs ? 16 : rows <= 8 ? rows : 8;     /* rows a group of kernel A' */
+     const long hcg_gy = (rows + hcg_rg - 1) / hcg_rg;
+-    if (fuses && n == kHcGN && lr % kHcGTile == 0 && lr <= 2L * kThreads
++    if (fuses && lr % kHcGTile == 0 && lr <= 2L * kThreads
+         && (hcg_nt + 1) * hcg_gy <= (long)kHcGTilesMax
+-        && rows >= 1 && rows <= hcg_max && injw && inj && g_hc_decode_form == 0
++        /* At n 2048 one row stays with the one-grid form (10.4 us a call against form G's 11.8);
++         * from two rows form G is level or ahead (12.6 at both for two, 12.7 against 15.3 at three). */
++        && rows >= (g2048 ? 2 : 1) && rows <= (g2048 ? 8 : hcg_max) && injw && inj && g_hc_decode_form == 0
+         && a->scratch_bytes >= fixed + hcg_gy * (hcg_nt + 1) * hc * hcg_rg * kHcGTile * 4) {
+         unsigned int* mc = hc_mix_ctr(s);
+         if (mc) {
+@@ -5918,10 +5935,11 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
+     }
+     const bool hcg = hcg_ctr != nullptr;
+     /* Kernel B3 for forms G and S at lr 320, a single row group; else the up-mix. */
+-    const bool hcw = hcg && lr == 320 && rows <= 16 && (rows <= 8 || hcs) && (n % 128) == 0
++    const bool hcw = hcg && (lr == 320 || (g2048 && lr == 256)) && rows <= 16 && (rows <= 8 || hcs) && (n % 128) == 0
+                      && (hrow % 2) == 0 && (xrow % 2) == 0;
+-    /* At n 2048 the one-grid form has no form G beside it and the tiled read is ahead at eight
+-     * rows (26.8 us a call against 28.0), so it keeps the tiled path's own threshold. */
++    /* At n 2048 without form G (no inject gains, or the pinned forms) the tiled read is ahead of
++     * the one-grid form at eight rows (26.8 us a call against 28.0), so that width keeps the tiled
++     * path's own threshold. */
+     const bool tiled  = can_tile && !hcg
+                         && rows >= (fuses && n == kHcGN ? kFusedMaxRows + 1 : kDecMinRows);
+     if (tiled) {
+@@ -6147,11 +6165,12 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
+         else       HC_S_E(1, R4dUnchained);
+ #undef HC_S_E
+     } else if (hcg) {
+-#define HC_G_E(RG_, CH_)                                                                         \
+-        emit_rc = R4D_EMIT(s, (hc_read_g_down_kernel<RG_, CH_>),                                 \
++#define HC_G_E(RG_, CH_, GN_)                                                                    \
++        emit_rc = R4D_EMIT(s, (hc_read_g_down_kernel<RG_, CH_, GN_>),                            \
+                            dim3((unsigned)((hcg_nt + 1) * hc), (unsigned)hcg_gy), dim3(kThreads), \
+-                           (unsigned)(RG_ * kHcGN * sizeof(unsigned short)), HC_GS_ARGS)
+-#define HC_G_K(RG_) do { if (chain) HC_G_E(RG_, r4dchain); else HC_G_E(RG_, R4dUnchained); } while (0)
++                           (unsigned)(RG_ * GN_ * sizeof(unsigned short)), HC_GS_ARGS)
++#define HC_G_N(RG_, GN_) do { if (chain) HC_G_E(RG_, r4dchain, GN_); else HC_G_E(RG_, R4dUnchained, GN_); } while (0)
++#define HC_G_K(RG_) do { if (g2048) HC_G_N(RG_, 2048); else HC_G_N(RG_, 2560); } while (0)
+         switch (hcg_rg) {
+             case 8:  HC_G_K(8); break;
+             case 7:  HC_G_K(7); break;
+@@ -6163,6 +6182,7 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
+             default: HC_G_K(1); break;
+         }
+ #undef HC_G_K
++#undef HC_G_N
+ #undef HC_G_E
+     } else if (g_hc_decode_form == 1)
+         emit_rc = f8 ? HC_READ_A(hc_read_a_2grid_kernel<true>) : HC_READ_A(hc_read_a_2grid_kernel<false>);
+@@ -6186,8 +6206,8 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
+     }
+     if (hcw) {
+         unsigned int* const qctr = q ? mctr : nullptr;
+-#define HC_UPW_E(RG_, I8_, CH_)                                                                  \
+-        emit_rc = R4D_EMIT(s, (hc_up_w_kernel<RG_, I8_, CH_>),                                   \
++#define HC_UPW_E(RG_, I8_, CH_, LR_)                                                             \
++        emit_rc = R4D_EMIT(s, (hc_up_w_kernel<RG_, I8_, CH_, LR_>),                              \
+                            dim3((unsigned)(n / kHcBCh)), dim3(kThreads), 0,                       \
+                            (const unsigned char*)up->data, (long)uld, (const unsigned short*)dbuf, \
+                            (const unsigned short*)h->data, (const float*)w->data,                \
+@@ -6197,8 +6217,10 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
+                            rq ? (float*)rqs->data : nullptr, qctr, (long)rows, (long)n, (long)lr, \
+                            (long)hrow, (long)xrow, (long)qrow, (long)srow, (long)rqrow,           \
+                            (long)rsrow, wadd)
++#define HC_UPW_L(RG_, I8_, LR_)                                                                  \
++        do { if (chain) HC_UPW_E(RG_, I8_, r4dchain, LR_); else HC_UPW_E(RG_, I8_, R4dUnchained, LR_); } while (0)
+ #define HC_UPW_K(RG_, I8_)                                                                       \
+-        do { if (chain) HC_UPW_E(RG_, I8_, r4dchain); else HC_UPW_E(RG_, I8_, R4dUnchained); } while (0)
++        do { if (lr == 256) HC_UPW_L(RG_, I8_, 256); else HC_UPW_L(RG_, I8_, 320); } while (0)
+ #define HC_UPW_R(RG_) do { if (i8) HC_UPW_K(RG_, true); else HC_UPW_K(RG_, false); } while (0)
+         switch (rows) {
+             case 16: HC_UPW_R(16); break; case 15: HC_UPW_R(15); break; case 14: HC_UPW_R(14); break;
+@@ -6210,6 +6232,7 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
+         }
+ #undef HC_UPW_R
+ #undef HC_UPW_K
++#undef HC_UPW_L
+ #undef HC_UPW_E
+     } else if (fused)
+         emit_rc = hc_up_mix_launch(up, (long)uld, f8, i8, dbuf, (const unsigned short*)h->data,
+-- 
+2.56.0
+

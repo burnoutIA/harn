@@ -145,6 +145,9 @@ export function profileFromMetadata({ meta }) {
     experts,
     expertsUsed: used,
     mtp: (get('nextn_predict_layers') ?? 0) > 0,
+    // La règle de découpage du tokeniseur (« qwen35 », « qwen4 »…) : un moteur qui ne la connaît pas
+    // refuse le modèle (Strata) ou le lirait de travers.
+    tokenizerPre: meta['tokenizer.ggml.pre'] ?? null,
     // q8_0 = 34 octets pour 32 valeurs, q4_0 = 18 : rapports à f16 (64 octets).
     kvBytesPerToken: { f16: Math.round(f16PerToken), q8_0: Math.round(f16PerToken * 34 / 64), q4_0: Math.round(f16PerToken * 18 / 64) },
   };

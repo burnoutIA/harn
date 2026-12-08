@@ -11,7 +11,7 @@ import path from 'node:path';
 import { llamAmpereEligible, mtpPlan } from './levers.mjs';
 import { github } from './github.mjs';
 import { sandboxAvailable, sandboxReady } from './sandbox.mjs';
-import { buildEngine, buildHip, installLlama, latestRelease } from './runtimes.mjs';
+import { buildEngine, buildHip, installLlama, latestRelease, pinnedRef } from './runtimes.mjs';
 import { modelById } from './catalog.mjs';
 import { DIRS } from './paths.mjs';
 import { getState, update } from './state.mjs';
@@ -68,6 +68,8 @@ const BUILTIN = {
   // correctifs) faisait 131 / 55.
   rdnaboosts: {
     id: 'rdnaboosts', label: 'llama.cpp RDNA Boosts', repo: 'burnoutIA/llama-cpp-rdna-boosts', source: 'build', builder: 'rdna',
+    // La publication de stew675 sur laquelle reposent les blocs de Harn (suivie par engine-updates.mjs).
+    upstreamTag: 'v16-4f9dfa0e3-r289',
     ref: '64f2e8862d4d208354ea0a3d0f29b53967a9f4e5', base: '4f9dfa0e360c2bbc3afdf11cbc6384f54a62c8ad',
     tree: '345e62faed5199208404b625c1e55c49ec5ac9e7', archsFrom: { repo: 'ggml-org/llama.cpp', ref: '4f9dfa0e360c2bbc3afdf11cbc6384f54a62c8ad' },
     isolated: true, eligible: rdna4Linux, ngram: true,
@@ -76,12 +78,17 @@ const BUILTIN = {
     // relit K 5 fois. Noyau seul, kv 16k : 101 → 36 µs (1 token), 370 → 78 µs (4 tokens). Hellfire Q5_K_M,
     // décodage à 13k / 27k : 83 / 64 → 98 / 87 tok/s sans spéculation, 71 / 49 → 100 / 96 avec MTP3.
     // GGML_CUDA_FA_MLA=0 le coupe.
-    patches: ['mla-decode.patch'],
+    // Correctif de Harn (src/assets/rdnaboosts/qwen4.patch) : Qwen4-35B-A3B. Le tokeniseur « qwen4 » et le
+    // rôle tool de la PR ggml-org/llama.cpp#33626, et le mélangeur hyper-connections rapide sur les tenseurs
+    // fusionnés hc_*_down_inject (il plantait). R9700, Q8_0, experts en RAM : 62 → 68 tok/s.
+    patches: ['mla-decode.patch', 'qwen4.patch'],
     // Bloc 0092 du fork de Harn : avec --spec-draft-mtp-vocab, le brouillon MTP garde tout le vocabulaire en notant
     // chaque token sur une copie 2 bits (Q2_0) de la tête de sortie, puis recalcule exactement les 64 meilleurs
     // (idée reprise de vllm-radiance). Uncensored Q4_K_M, 10 graines : MTP3 code 88,8 → 88,7, prose 48,2 → 53,4 ;
     // adaptatif ≤9 + n-gramme 115,4 → 115,1 / 43,0 → 47,4. Sans effet sur DFlash2.
-    env: { LLAMA_MTP_DRAFT_COARSE: '64', LLAMA_MTP_DRAFT_COARSE_TYPE: 'q2_0' },
+    // MOE_EXPERT_CACHE_RESERVE_MIB : le cache d'experts (modèles à experts en RAM) laisse 2 Gio libres sur la
+    // carte, au-dessus de la marge que Harn vérifie après le chargement (sinon il raccourcirait le contexte).
+    env: { LLAMA_MTP_DRAFT_COARSE: '64', LLAMA_MTP_DRAFT_COARSE_TYPE: 'q2_0', MOE_EXPERT_CACHE_RESERVE_MIB: '2048' },
     // La fenêtre MTP du brouillon (qui cassait la vision au-delà de la fenêtre : « failed to process mtmd
     // chunk », 2026-11-03) est désactivée par défaut depuis r247 (--spec-draft-kv-window, ex-variable
     // LLAMA_SPEC_DRAFT_WINDOW, que Harn fixait à 0).
@@ -100,12 +107,15 @@ const BUILTIN = {
       const context = tuning.kv !== 'f16' && per?.[tuning.kv] && per.f16
         ? Math.floor(tuning.context * per[tuning.kv] / per.f16 / 4096) * 4096 : tuning.context;
       const base = { ...tuning, context, backend: 'hip', kv: 'f16', kvV: undefined };
-      const mtp = { ...base, spec: { type: 'mtp', n: 3, pMin: 0, vocab: 98304 } };
+      // Brouillon MTP sur vocabulaire réduit : plante au chargement avec Qwen4-35B-A3B (qwen4exp, MTP dans le
+      // fichier, 2026-12-04) ; ce modèle garde le brouillon sur tout le vocabulaire.
+      const vocab = model.profile?.arch === 'qwen4exp' ? undefined : 98304;
+      const mtp = { ...base, spec: { type: 'mtp', n: 3, pMin: 0, vocab } };
       if (model.dflash) return [{ ...base, spec: { type: 'dflash', n: 4 } }, { ...base, spec: { type: 'dflash', n: 7 } }, ...(model.mtp && !tuning.noNextn ? [mtp] : [])];
       if (!model.mtp || tuning.noNextn) return [{ ...base, spec: tuning.spec }];
       // MTP adaptatif ≤6 avec seuil 0,3 : la profondeur s'arrête dès que le brouillon doute. Uncensored Q4_K_M
       // (2026-11-14, 10 graines) : code 119 / prose 47 contre 116 / 42 pour ≤9 seuil 0 ; ≤9 reste (Swift : n-gramme long).
-      return [mtp, { ...base, spec: { type: 'mtp-adaptive', n: 9, vocab: 98304 } }, { ...base, spec: { type: 'mtp-adaptive', n: 6, pMin: 0.3, vocab: 98304 } }];
+      return [mtp, { ...base, spec: { type: 'mtp-adaptive', n: 9, vocab } }, { ...base, spec: { type: 'mtp-adaptive', n: 6, pMin: 0.3, vocab } }];
     },
   },
 };
@@ -129,7 +139,13 @@ const patchesFor = (sheet) => (ADDED_PATCHES[sheet.id]?.ref === sheet.ref ? { pa
 
 export function engineSheet(id, hardware = getState().hardware) {
   if (!id) return BUILTIN.llama;
-  if (BUILTIN[id]) return BUILTIN[id];
+  if (BUILTIN[id]) {
+    // Un commit plus récent accepté (engine-updates.mjs) : compilé dans un dossier à son nom, l'ancien
+    // reste là pour revenir en arrière. RDNA Boosts (base + arbre vérifié) ne se surcharge pas ainsi.
+    const sheet = BUILTIN[id];
+    const ref = sheet.source === 'build' && !sheet.base ? pinnedRef(id, sheet.ref) : sheet.ref;
+    return ref === sheet.ref ? sheet : { ...sheet, ref, version: undefined };
+  }
   const added = addedSheets()[id];
   if (added) return { ...added, ...patchesFor(added), source: 'build', cudaArch: cudaArchOf(hardware), eligible: buildable };
   // Un moteur hors de la liste intégrée dont la fiche manque (accord perdu) : code non relu, donc
@@ -138,7 +154,9 @@ export function engineSheet(id, hardware = getState().hardware) {
 }
 // Les identifiants que findEngine donne aux moteurs ajoutés : seuls ceux-là sont nettoyés sans fiche.
 const ADDED_ID = /^(llama-pr-\d+|fork-[a-z0-9-]+|mix-[a-z0-9-]+)$/;
-const sheets = () => [...Object.keys(BUILTIN), ...Object.keys(addedSheets())].map((id) => engineSheet(id));
+// La version figée dans le code (avant tout accord de mise à jour).
+export const codeRef = (id) => BUILTIN[id]?.ref ?? null;
+export const sheets = () => [...Object.keys(BUILTIN), ...Object.keys(addedSheets())].map((id) => engineSheet(id));
 
 export const parseArchs = (source) => [...source.matchAll(/\{\s*LLM_ARCH_[A-Z0-9_]+,\s*"([^"]+)"\s*\}/g)].map((m) => m[1]);
 

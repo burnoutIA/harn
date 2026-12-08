@@ -1,0 +1,153 @@
+From 1adbe2f45deea2ed2f2d10d393443f7a0f19cfe0 Mon Sep 17 00:00:00 2001
+From: Spizzerp <spizzerp@noreply.codeberg.org>
+Date: Sat, 5 Dec 2026 18:05:14 +0100
+Subject: [PATCH 6/6] sched: --draft-hybrid-agree N, the hybrid's lookup only
+ where the head agrees
+
+The hybrid replaces the head's proposal with prompt lookup's on every long
+match. In a context full of similar code a long match is often a look-alike
+and not a copy in progress, and the head would have drafted the position
+right. With --draft-hybrid-agree N the lookup's proposal is taken only when
+its first N tokens are the head's own first N; otherwise the head's stays.
+0 (the default) is the behaviour so far. Lossless either way: every draft is
+verified.
+---
+ core/config.cpp          |  4 ++++
+ core/rad_core.h          |  6 ++++++
+ core/sched/scheduler.cpp | 18 ++++++++++++++++--
+ core/sched/scheduler.h   |  6 ++++++
+ tests/config_test.cpp    |  5 ++++-
+ 5 files changed, 36 insertions(+), 3 deletions(-)
+
+diff --git a/core/config.cpp b/core/config.cpp
+index a0f367b8..5a628803 100644
+--- a/core/config.cpp
++++ b/core/config.cpp
+@@ -1017,6 +1017,10 @@ const std::vector<ConfigOpt>& config_opts() {
+         opt_int("--draft-hybrid-match", "N",
+                 "the lookup match --draft-hybrid needs, in tokens (default 8,\n1 to 256)",
+                 &Config::draft_hybrid_match, 1, 256),
++        opt_int("--draft-hybrid-agree", "N",
++                "--draft-hybrid takes the lookup's proposal only when its first N\n"
++                "tokens are the head's own first N (0, the default: always; at\nmost 64)",
++                &Config::draft_hybrid_agree, 0, 64),
+         opt_bool("--dspark-walk", "MODE",
+                 "off (default) | on -- DeepSeek-V4.1's DSpark drafter walks its\n"
+                 "Markov tables over the whole vocabulary, as the reference\n"
+diff --git a/core/rad_core.h b/core/rad_core.h
+index 1e0882da..e914cf0c 100644
+--- a/core/rad_core.h
++++ b/core/rad_core.h
+@@ -1208,6 +1208,12 @@ struct Config {
+      * scheduler's hybrid_). Off by default. */
+     bool    draft_hybrid = false;
+     int     draft_hybrid_match = 8;
++    /* --draft-hybrid-agree N: the hybrid takes the lookup's proposal only when its first N tokens
++     * (or as many as both proposals hold) are the head's own first N; where they differ the head's
++     * proposal stays. A long match on text that is not being copied (a context full of similar
++     * code) then no longer displaces a head that would have drafted it right. 0 (the default)
++     * takes every long match, as before. The output is the same either way. */
++    int     draft_hybrid_agree = 0;
+     /* --dspark-walk: DeepSeek-V4.1's DSpark drafter walks its Markov tables over the whole
+      * vocabulary (RadBuildCtx::dspark_walk). Off by default: the walk re-ranks the head's top
+      * candidates. */
+diff --git a/core/sched/scheduler.cpp b/core/sched/scheduler.cpp
+index 5cb07896..9468495e 100644
+--- a/core/sched/scheduler.cpp
++++ b/core/sched/scheduler.cpp
+@@ -399,6 +399,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
+         dp.backoff = std::clamp(cfg.draft_probe_backoff, 0, DraftController::kBackoffMax);
+         hybrid_ = cfg.draft_hybrid;
+         hybrid_match_ = std::clamp(cfg.draft_hybrid_match, 1, 256);
++        hybrid_agree_ = std::clamp(cfg.draft_hybrid_agree, 0, (int)RAD_SCHED_MAX_SPEC);
+         if (dp.depth0 && !dp.adapt)
+             RAD_WARN("--draft-depth0 on: depth 0 acts only under the adaptive window, which is off "
+                      "(--draft-window)");
+@@ -415,7 +416,11 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
+             RAD_INFO("--draft-hybrid on: a sequence whose prompt lookup matches %d or more tokens back "
+                      "verifies the lookup's proposal instead of the head's, and its next step is "
+                      "planned after the commit", hybrid_match_);
+-        hybrid_lookup_ = hybrid_head_ = hybrid_unahead_ = 0;
++        if (hybrid_ && hybrid_agree_ > 0)
++            RAD_INFO("--draft-hybrid-agree %d: the lookup's proposal is taken only when its first "
++                     "%d token(s) are the head's own; otherwise the head's proposal stays",
++                     hybrid_agree_, hybrid_agree_);
++        hybrid_lookup_ = hybrid_head_ = hybrid_unahead_ = hybrid_disagree_ = 0;
+     }
+     RAD_TRY(draft_.configure(dp));
+     /* Prompt lookup as the deployment's only drafter verifies a proposal only when it pays
+@@ -2652,7 +2657,16 @@ const RadBatch* Scheduler::step(int* status) {
+                 int32_t look[RAD_SCHED_MAX_SPEC];
+                 int match = 0;
+                 const int k = lookup_into(s, draft_.next_depth(), look, &match, hybrid_match_);
+-                if (k > 0 && match >= hybrid_match_) {
++                bool take = k > 0 && match >= hybrid_match_;
++                /* --draft-hybrid-agree: the head drafted this position too, and where its first
++                 * tokens are not the lookup's the match is a look-alike, not a copy in progress. */
++                if (take && hybrid_agree_ > 0) {
++                    const int a = std::min(hybrid_agree_, std::min(k, (int)s.n_draft));
++                    for (int j = 0; j < a; ++j)
++                        if (look[j] != s.draft[j]) { take = false; break; }
++                    if (!take) ++hybrid_disagree_;
++                }
++                if (take) {
+                     for (int j = 0; j < k; ++j) s.draft[j] = look[j];
+                     s.n_draft = k;
+                     ngram = true;
+diff --git a/core/sched/scheduler.h b/core/sched/scheduler.h
+index c7660928..a9887680 100644
+--- a/core/sched/scheduler.h
++++ b/core/sched/scheduler.h
+@@ -539,6 +539,8 @@ public:
+     int64_t  hybrid_lookups() const { return hybrid_lookup_; }
+     int64_t  hybrid_heads() const { return hybrid_head_; }
+     int64_t  hybrid_unahead() const { return hybrid_unahead_; }
++    int      hybrid_agree() const { return hybrid_agree_; }
++    int64_t  hybrid_disagree() const { return hybrid_disagree_; }
+     LookupGate&          lookup_gate() { return lookup_; }
+     SchedMetrics         metrics() const;
+ 
+@@ -759,6 +761,10 @@ private:
+     bool    hybrid_ = false;
+     int     hybrid_match_ = LookupGate::kLongMatch;
+     int64_t hybrid_lookup_ = 0, hybrid_head_ = 0, hybrid_unahead_ = 0;
++    /* --draft-hybrid-agree: a long match takes the window only when its first hybrid_agree_ tokens
++     * are the head's own (0: always). hybrid_disagree_ counts the matches the head kept. */
++    int     hybrid_agree_ = 0;
++    int64_t hybrid_disagree_ = 0;
+     bool    hybrid_on() const { return hybrid_ && draft_head_ && debug_oracle_.empty(); }
+     /* The deployment declares a draft head (serial or block) that drafts chains. Not a tree head:
+      * a tree is verified only on a step issued ahead (Engine::step_loop), and the hybrid plans the
+diff --git a/tests/config_test.cpp b/tests/config_test.cpp
+index 35234880..772deb8a 100644
+--- a/tests/config_test.cpp
++++ b/tests/config_test.cpp
+@@ -593,6 +593,7 @@ TEST(draft_depth0_hybrid_and_dspark_walk_take_their_ranges) {
+     CHECK_EQ(d.draft_probe, 16);
+     CHECK_EQ(d.draft_probe_backoff, 0);
+     CHECK_EQ(d.draft_hybrid_match, 8);
++    CHECK_EQ(d.draft_hybrid_agree, 0);
+     Config c;
+     CHECK_EQ(parse({ "--draft-depth0", "on", "--draft-probe", "4096", "--draft-probe-backoff", "8",
+                      "--draft-hybrid", "on", "--draft-hybrid-match", "256", "--dspark-walk", "on" },
+@@ -605,6 +606,7 @@ TEST(draft_depth0_hybrid_and_dspark_walk_take_their_ranges) {
+     CHECK_EQ(parse({ "--draft-probe", "1" }, &e), RAD_E_INVAL);
+     CHECK_EQ(parse({ "--draft-probe-backoff", "9" }, &e), RAD_E_INVAL);
+     CHECK_EQ(parse({ "--draft-hybrid-match", "0" }, &e), RAD_E_INVAL);
++    CHECK_EQ(parse({ "--draft-hybrid-agree", "65" }, &e), RAD_E_INVAL);
+     CHECK_EQ(parse({ "--draft-depth0", "1" }, &e), RAD_E_INVAL);
+ }
+ 
+@@ -680,7 +682,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
+         { "--draft-max-lanes", { "2" } }, { "--draft-min-accept", { "2.1" } },
+         { "--draft-depth0", { "on" } }, { "--draft-probe", { "32" } },
+         { "--draft-probe-backoff", { "3" } }, { "--draft-hybrid", { "on" } },
+-        { "--draft-hybrid-match", { "12" } }, { "--dspark-walk", { "on" } },
++        { "--draft-hybrid-match", { "12" } }, { "--draft-hybrid-agree", { "2" } },
++        { "--dspark-walk", { "on" } },
+         { "--draft-coupling", { "on" } }, { "--draft-verify", { "block" } },
+         { "--draft-suffix", { "on" } }, { "--draft-suffix-min-match", { "5" } },
+         { "--draft-suffix-max", { "6" } }, { "--draft-suffix-min-score", { "0.4" } },
+-- 
+2.56.0
+

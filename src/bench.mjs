@@ -7,7 +7,7 @@ import { describe, startEngine, stopOthers } from './engine.mjs';
 import { alternates, engineSheet, ensureEngine, recordBuildFailure } from './engines.mjs';
 import { withGpu } from './gpu-queue.mjs';
 import { dflashEligible, gpuProfile, mtpPlan } from './levers.mjs';
-import { HYPERQWEN_ARMS, INK2_ARMS, RADIANCE_NATIVE_ARMS, STRATA_INKLING_ARMS, freeVram, loadWithHeadroom, recipeFor, runtimeKind, startingTuning } from './loading.mjs';
+import { HYPERQWEN_ARMS, INK2_ARMS, STRATA_INKLING_ARMS, radianceArmsOf, freeVram, loadWithHeadroom, recipeFor, runtimeKind, startingTuning } from './loading.mjs';
 import { writeMachineFacts } from './machine-doc.mjs';
 import { downloadFile } from './model-files.mjs';
 import { makePlan, OBJECTIVE } from './planner.mjs';
@@ -203,15 +203,21 @@ async function tuneModelInner(modelId, { startFrom = null, engine = null, onProg
     if (best.error) throw new Error(best.error);
     return finish(model, results, best);
   }
-  // Radiance natif : DSpark 7 adaptatif, puis sans brouillon. Même règle que Strata pour Inkling :
-  // DSpark gardé s'il gagne en code sans trop reculer ailleurs.
+  // Radiance natif : chaque réglage de la fiche (Inkling : DFlash2 adaptatif puis sans brouillon, gardé
+  // comme Strata s'il gagne en code sans trop reculer ailleurs ; Qwen4 : DFlash2 avec ou sans copies).
+  // Les autres fiches Radiance (Qwen4) : chacun de leurs réglages, le meilleur gardé.
   if (model.engine === 'radiance-native') {
+    const arms = Object.values(radianceArmsOf(model));
     const first = await trial('Radiance', initial.tuning);
-    const other = Object.values(RADIANCE_NATIVE_ARMS).find((arm) => arm.drafting !== (initial.tuning.drafting ?? 'dspark'));
-    const second = await trial('Radiance', other);
-    const [plain, dspark] = first.tuning.drafting === 'off' ? [first, second] : [second, first];
-    let best = better(second, first);
-    if (best === plain && prefersDspark(dspark, plain)) best = dspark;
+    let best = first;
+    for (const arm of arms.filter((a) => a.drafting !== (initial.tuning.drafting ?? arms[0].drafting))) {
+      const next = await trial('Radiance', arm);
+      // Un brouillon (DFlash2, DSpark) contre rien : gardé s'il gagne en code sans trop reculer ailleurs.
+      const plain = [best, next].find((r) => r.tuning.drafting === 'off');
+      const dspark = [best, next].find((r) => r.tuning.drafting && r.tuning.drafting !== 'off');
+      const winner = better(next, best);
+      best = plain && dspark && winner === plain && prefersDspark(dspark, plain) ? dspark : winner;
+    }
     if (best.error) throw new Error(best.error);
     return finish(model, results, best);
   }

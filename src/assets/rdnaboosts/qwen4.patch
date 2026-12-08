@@ -1,0 +1,149 @@
+Qwen4-35B-A3B (qwen4exp, 2026-12-04) sur RDNA Boosts r289.
+- llama-vocab, common/parsers/qwen3-coder : repris de ggml-org/llama.cpp#33626 (74e7f446) ;
+  tokeniseur « qwen4 » = qwen35 + ignore_merges, réflexion compacte et rôle tool de Qwen4.
+- qwen4exp.cpp : le GGUF officiel fusionne hc_*_down et hc_*_inject (hc_*_down_inject). Le chemin
+  rapide du mélangeur lisait w_down (nul) et plantait ; il reçoit maintenant deux vues de lignes
+  du tenseur fusionné (Q8_0 : lignes autonomes).
+
+diff --git a/common/parsers/qwen3-coder.cpp b/common/parsers/qwen3-coder.cpp
+index b8dc022..6dafdf7 100644
+--- a/common/parsers/qwen3-coder.cpp
++++ b/common/parsers/qwen3-coder.cpp
+@@ -20,12 +20,30 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+ 
+     auto is_qwen3_coder  = !supports_reasoning;
+ 
++    // Compact reasoning: "<think>" + reasoning + "</think>" + content with no separators (Qwen4), unlike the
++    // "<think>\n...\n</think>\n\n" of Qwen3.5. The template shows it when thinking is turned off.
++    bool compact_think = false;
++    if (supports_reasoning) {
++        autoparser::generation_params probe;
++        probe.messages              = json::array({ { { "role", "user" }, { "content", "x" } } });
++        probe.add_generation_prompt = true;
++        probe.enable_thinking       = false;
++        try {
++            compact_think = string_ends_with(common_chat_template_generation_prompt(tmpl, probe), "<think></think>");
++        } catch (const std::exception &) {
++            // a template that cannot render without thinking keeps the default layout
++        }
++    }
++
+     if (supports_reasoning) {
+         data.thinking_start_tag = "<think>";
+         // Support both </think> and <tool_call> as reasoning end sequences.
+         // The newline variant comes first so it is included in the forced message
+         // <function= is omitted, as it is a workaround for Qwen3-Coder which is not a thinking model
+         data.thinking_end_tags = { "\n</think>", "</think>", "<tool_call>" };
++        if (compact_think) {
++            data.thinking_end_tags = { "</think>", "<tool_call>" };
++        }
+         data.preserved_tokens.insert(data.preserved_tokens.end(), { "<think>", "</think>" });
+     }
+ 
+@@ -33,6 +51,7 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+         { COMMON_CHAT_ROLE_ASSISTANT, "<|im_start|>assistant"             },
+         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>user\n<tool_response>" }, // Qwen3-Coder, Qwen3.5, Nemotron Nano 3
+         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool_response"         }, // StepFun-3.5-Flash
++        { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool\n"                }, // Qwen4
+         { COMMON_CHAT_ROLE_USER,      "<|im_start|>user"                  },
+         { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>system"                },
+     };
+@@ -47,9 +66,9 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+ 
+         data.generation_prompt = GEN_PREFIX;
+         if (supports_reasoning) {
+-            data.generation_prompt += "<think>\n" + msg.reasoning_content;
++            data.generation_prompt += (compact_think ? "<think>" : "<think>\n") + msg.reasoning_content;
+             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+-                data.generation_prompt += "\n</think>\n\n";
++                data.generation_prompt += compact_think ? "</think>" : "\n</think>\n\n";
+             }
+         }
+         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
+index a282acb..a02d947 100644
+--- a/src/llama-vocab.cpp
++++ b/src/llama-vocab.cpp
+@@ -2583,6 +2583,11 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+                     tokenizer_pre == "qwen35") {
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
+                 clean_spaces = false;
++            } else if (
++                    tokenizer_pre == "qwen4") {
++                pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
++                ignore_merges = true;
++                clean_spaces = false;
+             } else if (
+                 tokenizer_pre == "stablelm2") {
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_STABLELM2;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 6b8efb6..7e0ccaa 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -774,6 +774,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
+     const int64_t hc_dim = hc * n_embd;
+     const int64_t nt     = x->ne[2];
+ 
++    // Merged-tensor GGUF (Qwen4-35B-A3B: hc_*_down_inject = [down | inject] rows): the fused mixer takes two
++    // row views of the one weight.  A quantized row is self-contained, so both views are contiguous rows of the
++    // original bytes; the generic chain below keeps using the merged weight in one matmul.
++    ggml_tensor * fw_down   = w_down;
++    ggml_tensor * fw_inject = w_inject;
++    if (fw_down == nullptr && w_down_inject != nullptr && w_down_inject->ne[1] > hc) {
++        const int64_t n_lo = w_down_inject->ne[1] - hc;
++        fw_down   = ggml_view_2d(ctx0, w_down_inject, w_down_inject->ne[0], n_lo, w_down_inject->nb[1], 0);
++        fw_inject = ggml_view_2d(ctx0, w_down_inject, w_down_inject->ne[0], hc,   w_down_inject->nb[1], n_lo * w_down_inject->nb[1]);
++    }
++
+     // decode/verify band (nt <= HC_FUSED_MAX_TOKENS, HC_BF16_MAX_TOKENS for the BF16 mixer): fuse the whole mixer - grouped
+     // RMSNorm, gamma scale, both LoRA products with the silu/sigmoid gating, the
+     // stream collapse AND the inject product - into one dispatch; the model views the
+@@ -788,30 +799,30 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
+     // (LLAMA_HC_MIX_BF16=0 keeps the unfused chain)
+     static const bool hc_mix_bf16 = [] { const char * e = getenv("LLAMA_HC_MIX_BF16"); return !e || atoi(e) != 0; }();
+     // only the GPU backend implements the BF16 variant: hc weights in a host buffer (CPU-only, -ot) keep the chain
+-    const bool fused_bf16 = hc_mix_bf16 && hc == 4 && w_down->ne[1] == 320 && w_down->type == GGML_TYPE_BF16 && w_up->type == GGML_TYPE_BF16 &&
+-                            (w_inject == nullptr || w_inject->type == GGML_TYPE_BF16) &&
+-                            w_down->buffer != nullptr && !ggml_backend_buffer_is_host(w_down->buffer);
+-    const bool fused_ok = fused_bf16 || (w_down->type == GGML_TYPE_Q8_0 && w_up->type == GGML_TYPE_Q8_0 &&
+-                          (w_inject == nullptr || w_inject->type == GGML_TYPE_F32 || w_inject->type == GGML_TYPE_Q8_0));
++    const bool fused_bf16 = hc_mix_bf16 && hc == 4 && fw_down != nullptr && fw_down->ne[1] == 320 && fw_down->type == GGML_TYPE_BF16 && w_up->type == GGML_TYPE_BF16 &&
++                            (fw_inject == nullptr || fw_inject->type == GGML_TYPE_BF16) &&
++                            fw_down->buffer != nullptr && !ggml_backend_buffer_is_host(fw_down->buffer);
++    const bool fused_ok = fused_bf16 || (fw_down != nullptr && fw_down->type == GGML_TYPE_Q8_0 && w_up->type == GGML_TYPE_Q8_0 &&
++                          (fw_inject == nullptr || fw_inject->type == GGML_TYPE_F32 || fw_inject->type == GGML_TYPE_Q8_0));
+     // nt == 0 appears in the reservation-only graphs (the old nt == 1 gate excluded them).
+     // The band covers decode AND short prefill chunks: a <= HC_FUSED_MAX_TOKENS-token batch
+     // cannot be told apart from a verify batch, and both must use the decode arithmetic.
+     if (nt > 0 && nt <= (fused_bf16 ? HC_BF16_MAX_TOKENS : HC_FUSED_MAX_TOKENS) && cparams.fused_hc_mix && fused_ok) {
+         // w_inject == nullptr only for the head call (il = -1): no tail
+-        ggml_tensor * dst_t = ggml_hc_mix(ctx0, x, w_norm, w_down, w_up, w_inject,
++        ggml_tensor * dst_t = ggml_hc_mix(ctx0, x, w_norm, fw_down, w_up, fw_inject,
+                 hc, hparams.f_norm_rms_eps);
+-        const int64_t out_n = n_embd + (w_inject ? hc : 0);
++        const int64_t out_n = n_embd + (fw_inject ? hc : 0);
+         // planar output (BF16 path): mixed [n_embd, nt] then inject [hc, nt], both contiguous, so the verify band
+         // needs no ggml_cont of the mixed head; byte-identical at nt == 1.  LLAMA_HC_MIX_PLANAR=0 disables it.
+         static const bool planar_env = [] { const char * e = getenv("LLAMA_HC_MIX_PLANAR"); return !e || atoi(e) != 0; }();
+-        const bool planar = planar_env && fused_bf16 && w_inject != nullptr;
++        const bool planar = planar_env && fused_bf16 && fw_inject != nullptr;
+         if (planar) {
+             ggml_hc_mix_set_planar(dst_t);
+         }
+         ggml_tensor * mixed;
+         if (planar) {
+             mixed = ggml_view_2d(ctx0, dst_t, n_embd, nt, ggml_row_size(GGML_TYPE_F32, n_embd), 0);
+-        } else if (w_inject) {
++        } else if (fw_inject) {
+             // mixed = the head of dst [n_embd]; inject = the tail [hc]
+             mixed = ggml_view_2d(ctx0, dst_t, n_embd, nt,
+                     ggml_row_size(GGML_TYPE_F32, out_n), 0);
+@@ -827,7 +838,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
+             mixed = dst_t;
+         }
+         cb(mixed, "hc_mixed", il);
+-        if (inject && w_inject) {
++        if (inject && fw_inject) {
+             *inject = planar
+                 ? ggml_view_2d(ctx0, dst_t, hc, nt, ggml_row_size(GGML_TYPE_F32, hc), ggml_row_size(GGML_TYPE_F32, n_embd*nt))
+                 : ggml_view_2d(ctx0, dst_t, hc, nt,

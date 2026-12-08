@@ -12,6 +12,14 @@ import { linuxPython } from './hardware.mjs';
 import { DIRS } from './paths.mjs';
 import { getState, update } from './state.mjs';
 
+// Version d'un moteur figé : celle du code, ou une plus récente que l'utilisateur a acceptée
+// (engine-updates.mjs, state.enginePins). L'accord ne vaut que pour la version du code d'alors :
+// quand le code monte lui-même de version, il reprend la main.
+export const pinnedRef = (id, code) => {
+  const pin = getState().enginePins?.[id];
+  return pin?.code === code && pin.ref ? pin.ref : code;
+};
+
 const run = promisify(execFile);
 // Une compilation de moteur prend tous les cœurs 10 à 20 minutes, souvent pendant un banc : en
 // priorité basse, le bureau reste fluide (le processeur reste à 100 %, mais cède la main).
@@ -449,7 +457,7 @@ export async function buildHip(sheet, hardware, onLog = () => {}) {
 // v0.2.21 (2026-11-25) : l'application vit dans terminal/ (setup.py, serve/, tools/, .venv, configs,
 // depuis la 0.2.16), iq_pack lit les GGUF seul (plus de gguf-py de llama.cpp). R9700, Swift IQ2_XS,
 // mêmes fichiers et même pack : code 136 → 144 tok/s, 28k 92 → 106, prompt 2 970 → 3 355 tok/s.
-const STRATA_COMMIT = '2af30ccaa0729177c4725ee2073f72bf550e2f86';
+export const STRATA = { repo: 'Niko1221/Strata', code: '2af30ccaa0729177c4725ee2073f72bf550e2f86', get commit() { return pinnedRef('strata', this.code); } };
 // Le commit déplié dans Strata-main : un autre (installation antérieure) est remplacé en entier.
 const strataMark = (repoDir) => path.join(repoDir, '.harn-commit');
 // Là où vivent setup.py, serve/, tools/, le .venv et les configs : terminal/ depuis la 0.2.16.
@@ -484,7 +492,7 @@ async function runStrataSetup(repoDir, appDir, model, contextSize, onLog, ggufDi
   // setup.py nomme sa config strata-<famille>-<taille>.json (en minuscules depuis la 0.2.16).
   const config = (await readdir(appDir)).find((name) => name.startsWith(`strata-${model.strataFamily ?? 'swift'}`) && name.endsWith('.json') && name.toLowerCase().includes(model.strataModel.toLowerCase()));
   if (!config) throw new Error('L’installeur de Strata n’a pas écrit de config pour ce modèle');
-  const info = { kind: 'strata', commit: STRATA_COMMIT, dir: appDir, config, python: strataPython(appDir), installedAt: new Date().toISOString() };
+  const info = { kind: 'strata', commit: STRATA.commit, dir: appDir, config, python: strataPython(appDir), installedAt: new Date().toISOString() };
   update((s) => { s.runtimes[`strata-${model.strataModel}`] = info; });
   return info;
 }
@@ -501,7 +509,7 @@ export async function installStrata(model, contextSize, onLog = () => {}, { gguf
   const script = LINUX ? 'setup.sh' : 'START-HERE.bat';
   const ext = LINUX ? 'tar.gz' : 'zip';
   const current = (await readFile(strataMark(repoDir), 'utf8').catch(() => '')).trim();
-  const upgrade = current !== STRATA_COMMIT || !(await stat(path.join(repoDir, script)).catch(() => null));
+  const upgrade = current !== STRATA.commit || !(await stat(path.join(repoDir, script)).catch(() => null));
   // Les Flash-Next ajoutés (iq_pack) : leur premier fichier, lu dans leur config avant qu'elle parte.
   const packs = [];
   if (upgrade) {
@@ -513,28 +521,28 @@ export async function installStrata(model, contextSize, onLog = () => {}, { gguf
     }
     const zip = await download({
       id: 'runtime:strata',
-      label: `Strata (runtime MoE, ${STRATA_COMMIT.slice(0, 7)})`,
-      url: `https://github.com/Niko1221/Strata/archive/${STRATA_COMMIT}.${ext}`,
-      dest: path.join(DIRS.downloads, `strata-${STRATA_COMMIT.slice(0, 7)}.${ext}`),
+      label: `Strata (runtime MoE, ${STRATA.commit.slice(0, 7)})`,
+      url: `https://github.com/${STRATA.repo}/archive/${STRATA.commit}.${ext}`,
+      dest: path.join(DIRS.downloads, `strata-${STRATA.commit.slice(0, 7)}.${ext}`),
     });
     await beforeReplace();
     // L'archive d'un commit se déplie dans Strata-<commit> : ramenée au nom attendu partout.
-    const unpacked = path.join(dir, `Strata-${STRATA_COMMIT}`);
+    const unpacked = path.join(dir, `Strata-${STRATA.commit}`);
     await rm(repoDir, { recursive: true, force: true });
     await rm(unpacked, { recursive: true, force: true });
     await extract(zip, dir);
     await rename(unpacked, repoDir);
-    await writeFile(strataMark(repoDir), `${STRATA_COMMIT}\n`);
+    await writeFile(strataMark(repoDir), `${STRATA.commit}\n`);
   }
   const appDir = await strataApp(repoDir);
   const info = await runStrataSetup(repoDir, appDir, model, contextSize, onLog, ggufDir);
   if (upgrade) {
     for (const { model: other, context } of others.filter((o) => !o.model.strataPack && o.model.id !== model.id)) {
-      onLog(`Strata ${STRATA_COMMIT.slice(0, 7)} : remise en place de ${other.strataModel} (fichiers déjà là)`);
+      onLog(`Strata ${STRATA.commit.slice(0, 7)} : remise en place de ${other.strataModel} (fichiers déjà là)`);
       await runStrataSetup(repoDir, appDir, other, context, onLog, null);
     }
     for (const { model: other, context, firstShard } of packs) {
-      onLog(`Strata ${STRATA_COMMIT.slice(0, 7)} : nouveau pack pour ${other.id}`);
+      onLog(`Strata ${STRATA.commit.slice(0, 7)} : nouveau pack pour ${other.id}`);
       await installStrataPack(other, firstShard, context, onLog);
     }
   }
@@ -559,7 +567,14 @@ export async function strataBase() {
   }
   return null;
 }
-export const strataTakes = async (profile) => profile?.arch === STRATA_ARCH && Boolean(await strataBase());
+// Les règles de découpage que le tokeniseur de Strata connaît (strata_tokenizer.py, pre_tokenizer_kind ;
+// vide = qwen35). Qwen4-35B-A3B (2026-12-04) est un qwen4exp, mais découpe avec « qwen4 » (qwen35 +
+// ignore_merges) : iq_pack s'arrête dessus. Il va alors à llama.cpp (RDNA Boosts).
+// Les découpages que Strata lit (strata_tokenizer.py), plus ceux qu'une version acceptée depuis a
+// ajoutés (la veille les relève dans son code : engine-updates.mjs).
+const strataReads = (pre) => !pre || ['qwen35', 'qwen2'].includes(pre) || String(pre).startsWith('deepseek')
+  || Boolean(getState().enginePins?.strata?.code === STRATA.code && getState().enginePins.strata.reads?.includes(pre));
+export const strataTakes = async (profile) => profile?.arch === STRATA_ARCH && strataReads(profile.tokenizerPre) && Boolean(await strataBase());
 
 const setFlag = (args, flag, value) => { const copy = [...args]; const at = copy.indexOf(flag); if (at >= 0) copy[at + 1] = value; else copy.push(flag, value); return copy; };
 
@@ -766,7 +781,8 @@ export async function installRadiance(onLog = () => {}) {
 // de réseau. En HIP sur la Radeon ; sur le processeur avec NVIDIA, où 131k laissent ~2 Go à la 3090.
 export const INK2 = {
   repo: 'burnoutIA/moteurs',
-  commit: '5aad758222b14f40b8a3f8261d3a7747e856552d',
+  code: '5aad758222b14f40b8a3f8261d3a7747e856552d',
+  get commit() { return pinnedRef('ink2', this.code); },
   pip: ['tokenizers==0.23.3', 'jinja2==3.1.6'],
   llamaCommit: 'c74c71a6f7a0b06df30f979520e5d9a86a4d60ad',
 };
@@ -872,7 +888,8 @@ export async function installInk2(hardware, onLog = () => {}) {
 // Commit figé, compilé dans la bulle ; la façade OpenAI (outils/serveur.py) dans un venv à lui.
 export const LFM3 = {
   repo: 'burnoutIA/moteurs',
-  commit: 'ebce16bcadbfd46e86215137b2031e39eaea2e7c',
+  code: 'ebce16bcadbfd46e86215137b2031e39eaea2e7c',
+  get commit() { return pinnedRef('lfm3', this.code); },
   pip: ['tokenizers==0.23.3', 'jinja2==3.1.6'],
 };
 export async function installLfm3(hardware, onLog = () => {}) {
@@ -950,7 +967,8 @@ export async function installLfm3(hardware, onLog = () => {}) {
 // la bulle ; le moteur tourne ensuite hors d'elle, lancé par server.py, comme pour le Flash-Next.
 export const STRATA_INKLING = {
   repo: 'Niko1221/Strata',
-  commit: '2af30ccaa0729177c4725ee2073f72bf550e2f86',
+  code: '2af30ccaa0729177c4725ee2073f72bf550e2f86',
+  get commit() { return pinnedRef('strata-inkling', this.code); },
 };
 export async function installStrataInkling(hardware, onLog = () => {}) {
   if (!LINUX) throw new Error('Strata pour Inkling n’est installé par Harn que sous Linux');
@@ -1049,28 +1067,54 @@ export async function strataInklingTokenizer(runtime, tokenizerJson, template, o
 
 // ── Radiance natif : le moteur C++/HIP de StillDeadcode (Codeberg), pas l'image vLLM « radiance » ──
 // Un serveur OpenAI à lui, ses noyaux RDNA4 (libr4d, gfx1200/gfx1201), ses architectures en
-// greffons .so (arch/inkling2) et ses conteneurs .rad. Inkling 2 Mini n'est pas encore sur main :
-// la PR Tangenius/radiance#1 (d34cc35), empilée sur StillDeadcode/radiance#613 → #608 → #585/#586,
-// toutes ouvertes le 2026-11-26. Mesuré ce jour-là sur une R9700, conteneur gostar77 (experts NVFP4,
-// le reste en int8, DSpark 7) : 115-130 tok/s en code jusqu'à 100k, ~105 à 250k (llama.cpp : 28,
-// ink2 : 65, Strata SQ-10 : 78) ; préremplissage ~5 200 tok/s à 45k ; chargement en 6 s.
-// Compilé dans la bulle avec le ROCm de Harn : ni Docker ni réseau. Les en-têtes de FFmpeg
-// (libav*-dev) donnent le décodage des images ; sans eux le serveur ne lit que le texte.
-// Les tests ne sont pas compilés (museglimmer_test ne passe pas avec ce clang, sans effet sur le serveur).
+// greffons .so (arch/inkling2, arch/qwen4exp_fp8…) et ses conteneurs .rad.
+// La version publiée 2.5.0 (tag v2.5.0), qui sert Inkling 2 Mini et Qwen4-35B-A3B, plus les six correctifs de
+// Spizzerp (github.com/Spizzerp/qwen4-35b-a3b-r9700-radiance, 2026-12-05, src/assets/radiance-native) :
+// - 0001-0003 : les formes rapides de la lecture hyper-connections à la largeur de Qwen4-35B (écrites pour
+//   Qwen3.8-Flash-Next), pour 1 à 16 lignes (~6-8 % sur tout) ;
+// - 0004-0006 : DFlash2 garde son bloc de 8 lignes sous une fenêtre de vérification de 16, et la recherche
+//   de copies dans la conversation n'est prise que quand le brouillon est d'accord sur son premier token
+//   (draft-hybrid-agree) : une modification qui recopie un fichier avance jusqu'à 16 tokens par pas.
+// L'arbre obtenu est vérifié : celui que l'auteur a mesuré. R9700, Qwen4 IQ4R-V4 + DFlash2 (davetha),
+// 2026-12-06, température 1, réflexion coupée : ~319 tok/s en code, ~199 en prose, prompt de 19k lu à
+// ~9 600 tok/s ; IQ de Harn 124 (llama.cpp UD-Q5_K_XL : 103 tok/s au banc, IQ 124).
+// Avant (2026-11-26) : la PR Tangenius/radiance#1 (d34cc35), dépôt disparu depuis.
+// Compilé dans la bulle avec le ROCm de Harn : ni Docker ni réseau. Comme l'image officielle, le code
+// processeur passe par le gcc du système (le clang de ROCm 10.1 refuse libref/ref_sample.cpp : OpenMP et
+// liaisons structurées) et le code de la carte par le clang de ROCm. Les en-têtes de FFmpeg (libav*-dev)
+// donnent le décodage des images ; sans eux le serveur ne lit que le texte. Les tests ne sont pas compilés.
 export const RADIANCE_NATIVE = {
-  repo: 'Tangenius/radiance',
-  commit: 'd34cc357ae88402a67b69bed7a1b3dd3c9a54e0f',
+  repo: 'StillDeadcode/radiance',
+  tag: 'v2.5.0',
+  code: 'e96d7d3f0f510e583c915d0cf1e2752199064b24',
+  get commit() { return pinnedRef('radiance-native', this.code); },
+  // L'arbre git après les correctifs : celui mesuré (build.sh de Spizzerp).
+  tree: '93a6857f2075b17b4bcb940f57b7b6681c920650',
+  patches: [
+    '0001-libr4d-hc_read-s-preloaded-prologue-and-one-grid-for.patch',
+    '0002-libr4d-hc_read-decode-form-G-and-kernel-B3-at-n-2048.patch',
+    '0003-libr4d-hc_read-decode-form-S-at-n-2048-9-to-16-rows-.patch',
+    '0004-qwen4exp-DFlash2-s-trained-block-as-its-short-block-.patch',
+    '0005-gdn_q-the-conv-recurrent-fold-on-the-steps-that-fit-.patch',
+    '0006-sched-draft-hybrid-agree-N-the-hybrid-s-lookup-only-.patch',
+  ],
+  // Les architectures que les fiches de Harn chargent.
+  archs: ['inkling2', 'qwen4exp_fp8'],
 };
+const RADIANCE_NATIVE_ASSETS = fileURLToPath(new URL('./assets/radiance-native/', import.meta.url));
 export const FFMPEG_DEV = ['libavformat-dev', 'libavcodec-dev', 'libavutil-dev', 'libswscale-dev', 'libswresample-dev'];
 export async function installRadianceNative(hardware, onLog = () => {}) {
   if (!LINUX) throw new Error('Radiance n’est installé par Harn que sous Linux');
   const dir = path.join(DIRS.runtime, 'radiance-native');
-  const src = path.join(dir, `radiance-${RADIANCE_NATIVE.commit.slice(0, 12)}`);
+  const commit = RADIANCE_NATIVE.commit;
+  // Les correctifs ne valent que pour la version pour laquelle ils ont été écrits.
+  const patched = commit === RADIANCE_NATIVE.code;
+  const src = path.join(dir, `radiance-${commit.slice(0, 12)}${patched ? `-${RADIANCE_NATIVE.tree.slice(0, 8)}` : ''}`);
   const target = rdna4Target(hardware);
   const buildDir = path.join(src, `build-${target}`);
   const exe = path.join(buildDir, 'bin', 'radiance');
   const home = path.join(buildDir, 'radiance_home');
-  const build = `${RADIANCE_NATIVE.commit}@${target}`;
+  const build = `${commit}${patched ? `+${RADIANCE_NATIVE.tree.slice(0, 12)}` : ''}@${target}`;
   const existing = getState().runtimes['radiance-native'];
   const built = async (file) => Boolean(await stat(file).catch(() => null));
   if (existing?.build === build && (await built(existing.exe))) return existing;
@@ -1083,36 +1127,51 @@ export async function installRadianceNative(hardware, onLog = () => {}) {
   if (!((await builtCommit(src)) === build && (await built(exe)))) {
     const archive = await download({
       id: 'runtime:radiance-native',
-      label: `Radiance (${RADIANCE_NATIVE.repo} ${RADIANCE_NATIVE.commit.slice(0, 7)})`,
-      url: `https://codeberg.org/${RADIANCE_NATIVE.repo}/archive/${RADIANCE_NATIVE.commit}.tar.gz`,
-      dest: path.join(DIRS.downloads, `radiance-${RADIANCE_NATIVE.commit.slice(0, 7)}.tar.gz`),
+      label: `Radiance (${RADIANCE_NATIVE.repo} ${patched ? RADIANCE_NATIVE.tag : commit.slice(0, 7)})`,
+      url: `https://codeberg.org/${RADIANCE_NATIVE.repo}/archive/${commit}.tar.gz`,
+      dest: path.join(DIRS.downloads, `radiance-${commit.slice(0, 7)}.tar.gz`),
     });
     const unpacked = path.join(dir, 'radiance');
     for (const folder of [src, unpacked]) await rm(folder, { recursive: true, force: true });
     await extract(archive, dir);
     await rename(unpacked, src);
+    if (patched) {
+      // git am n'exécute rien : appliqué hors de la bulle, sur un dépôt créé pour l'occasion.
+      const git = (args) => runLogged('git', ['-c', 'user.name=harn', '-c', 'user.email=harn@localhost', '-c', 'commit.gpgsign=false', ...args],
+        { cwd: src, env: { ...process.env, GIT_COMMITTER_NAME: 'harn', GIT_COMMITTER_EMAIL: 'harn@localhost' } }, onLog);
+      await git(['init', '-q']);
+      await git(['add', '-A', '-f']);
+      await git(['commit', '-q', '-m', `radiance ${RADIANCE_NATIVE.tag}`]);
+      onLog(`Correctifs de Spizzerp (${RADIANCE_NATIVE.patches.length})`);
+      await git(['am', '-q', ...RADIANCE_NATIVE.patches.map((name) => path.join(RADIANCE_NATIVE_ASSETS, name))]);
+      const tree = (await run('git', ['rev-parse', 'HEAD^{tree}'], { cwd: src })).stdout.trim();
+      if (tree !== RADIANCE_NATIVE.tree) throw new Error(`Radiance : les sources corrigées ne sont pas celles mesurées (arbre ${tree.slice(0, 12)}, attendu ${RADIANCE_NATIVE.tree.slice(0, 12)})`);
+    }
     // Le ROCm de Harn. -isystem : les en-têtes HIP de la distribution (/usr/include/hip, ROCm 7.1 sur
     // Ubuntu 26.04) passent sinon devant et ne compilent pas (__ocml_exp10_f32).
     const rocm = await ensureRocm(onLog);
     const clang = path.join(rocm, 'llvm', 'bin');
     const configure = ['-S', src, '-B', buildDir, '-DCMAKE_BUILD_TYPE=Release', `-DRAD_GPU_TARGETS=${target}`, '-DRAD_WITH_HIP=ON', '-DRAD_WITH_FFMPEG=ON', '-DRAD_BUILD_TESTS=OFF',
-      `-DCMAKE_C_COMPILER=${path.join(clang, 'clang')}`, `-DCMAKE_CXX_COMPILER=${path.join(clang, 'clang++')}`, `-DCMAKE_HIP_COMPILER_ROCM_ROOT=${rocm}`,
+      '-DCMAKE_C_COMPILER=gcc', '-DCMAKE_CXX_COMPILER=g++', `-DCMAKE_HIP_COMPILER=${path.join(clang, 'clang++')}`, `-DCMAKE_HIP_COMPILER_ROCM_ROOT=${rocm}`,
       `-DCMAKE_HIP_FLAGS=--rocm-path=${rocm} -isystem ${path.join(rocm, 'include')}`, `-DCMAKE_CXX_FLAGS=-isystem ${path.join(rocm, 'include')}`, `-DCMAKE_PREFIX_PATH=${rocm}`];
     const env = { ...process.env, PATH: `${path.join(rocm, 'bin')}:${clang}:${process.env.PATH}`, ROCM_PATH: rocm, HIP_PATH: rocm, HIP_PLATFORM: 'amd' };
     // Dans la bulle : le système en lecture seule, ROCm en lecture, les seules sources en écriture, sans réseau.
     const step = (args) => {
       const boxed = sandboxed('cmake', args, { writable: [src], readable: [rocm], cwd: src });
       const { command, args: full } = niced(boxed.command, boxed.args);
-      return runLogged(command, full, { cwd: src, env, timeout: 90 * 60_000 }, onLog);
+      return runLogged(command, full, { cwd: src, env, timeout: 120 * 60_000 }, onLog);
     };
     onLog(`Configuration de Radiance (HIP ${target}, ROCm ${ROCM.version}), dans la bulle`);
     await step(configure);
-    onLog('Compilation de Radiance : le serveur, les noyaux RDNA4 et les architectures (~10 min)');
-    await step(['--build', buildDir, '-j', String(os.availableParallelism())]);
-    if (!(await built(exe)) || !(await built(path.join(home, 'architectures', 'inkling2.so')))) throw new Error('Radiance : la compilation n’a pas produit le serveur et ses greffons');
+    // 12 compilations à la fois au plus : au-delà, un fichier HIP de libr4d a été tué faute de mémoire
+    // (R9700, 122 Go de RAM, 2026-12-06).
+    onLog('Compilation de Radiance : le serveur, les noyaux RDNA4 et les architectures (~15 min)');
+    await step(['--build', buildDir, '-j', String(Math.min(12, os.availableParallelism()))]);
+    const plugins = await Promise.all(RADIANCE_NATIVE.archs.map((arch) => built(path.join(home, 'architectures', `${arch}.so`))));
+    if (!(await built(exe)) || !plugins.every(Boolean)) throw new Error('Radiance : la compilation n’a pas produit le serveur et ses greffons');
     await writeFile(path.join(src, '.harn-commit'), build);
   }
-  const info = { kind: 'radiance-native', commit: RADIANCE_NATIVE.commit, build, dir, src, exe, home,
+  const info = { kind: 'radiance-native', commit, tag: patched ? RADIANCE_NATIVE.tag : null, build, dir, src, exe, home,
     builtWith: `ROCm ${ROCM.version}, ${target}`, installedAt: new Date().toISOString() };
   update((s) => { s.runtimes['radiance-native'] = info; });
   return info;

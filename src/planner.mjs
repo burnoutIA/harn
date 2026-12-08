@@ -40,7 +40,9 @@ const COMPUTE_GIB = 1.3;
 const HEADROOM_GIB = 1.5;
 const round = (tokens) => Math.floor(tokens / 4096) * 4096;
 
-const weightsOf = (model) => model.files.reduce((sum, file) => sum + file.bytes, 0) / GiB;
+// Experts en RAM (hostExperts) : la carte ne porte que le reste (gpuWeightsGiB), le cache d'experts
+// du moteur prend ce que le contexte laisse.
+const weightsOf = (model) => model.gpuWeightsGiB ?? model.files.reduce((sum, file) => sum + file.bytes, 0) / GiB;
 const vramBudgetOf = (hardware, desktopGiB) => hardware.vramGiB - desktopGiB - HEADROOM_GIB - COMPUTE_GIB;
 
 function llamaCapacity(model, hardware, desktopGiB) {

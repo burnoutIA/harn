@@ -924,6 +924,38 @@ function hubSection() {
   return `<div>${head}<div style="display:grid;gap:12px;margin-top:16px">${upd}${empty}${cards ? `<div class="models">${cards}</div>` : ''}${noEngine}</div></div>`;
 }
 
+// ── Veille des moteurs ─────────────────────────────────────
+// Chaque moteur est figé sur une version ; une fois par jour, Harn regarde si ses auteurs ont publié
+// plus récent et ce que ça apporterait ici. Mettre à jour = installer à côté, repasser les modèles au
+// banc, revenir en arrière si l'un échoue ou ralentit.
+const shortRef = (ref) => (ref && /^[0-9a-f]{40}$/.test(ref) ? ref.slice(0, 7) : ref ?? '?');
+function enginesSection() {
+  const w = state.engineWatch ?? {};
+  const items = w.items ?? [];
+  const head = `<div class="group-title hub-head"><h2>Moteurs</h2><span>${w.checking ? 'vérification en cours…' : w.checkedAt ? `vérifié ${daysAgo(w.checkedAt)} à ${clock(w.checkedAt)}` : 'pas encore vérifié'}</span>
+    <button class="btn small ghost" data-action="engines-check" ${w.checking || w.applying ? 'disabled' : ''}>Vérifier maintenant</button></div>`;
+  const applying = w.applying ? `<div class="tip">${icon.info}<span><b>Mise à jour en cours</b> : ${esc(w.applying.detail ?? w.applying.id)}</span></div>` : '';
+  const last = w.last && !w.applying ? `<div class="tip">${icon.info}<span><b>${esc(items.find((i) => i.id === w.last.id)?.label ?? w.last.id)} ${esc(w.last.label ?? '')}</b> : ${w.last.ok ? 'mise à jour gardée' : `version précédente remise${w.last.error ? ` (${esc(w.last.error)})` : ''}`}${(w.last.results ?? []).length ? ` · ${w.last.results.map((r) => `${esc(nameOf(r.id))} ${r.before ? fr(r.before, 1) : '—'} → ${r.after ? `${fr(r.after, 1)} tok/s` : esc(r.error ?? 'échec')}`).join(' · ')}` : ''}</span></div>` : '';
+  const rows = items.filter((i) => i.status !== 'current').map((i) => {
+    const target = i.target ? (i.target.tag ?? shortRef(i.target.sha)) : null;
+    const models = i.models?.length ? `<p class="why">Sert ici : ${i.models.map((id) => esc(nameOf(id))).join(', ')}</p>` : '';
+    const unlocks = (i.unlocks ?? []).map((u) => `<p class="why"><b>${esc(nameOf(u.id))}</b> : cette version ${esc(u.what)}</p>`).join('');
+    const changes = i.changes?.length ? `<ul class="why">${i.changes.slice(0, 4).map((c) => `<li>${esc(c)}</li>`).join('')}</ul>` : '';
+    const action = i.status !== 'available' ? '' : i.manual
+      ? `<p class="why">À intégrer à la main : ${esc(i.manual)}.</p>`
+      : `<button class="btn violet" data-action="engine-update" data-id="${esc(i.id)}" data-label="${esc(i.label)}" data-target="${esc(target)}" data-count="${i.models?.length ?? 0}" ${w.applying ? 'disabled' : ''}>${icon.bolt} Mettre à jour et mesurer</button>`;
+    return `<article class="card">
+      <div class="title-row"><div><h3>${esc(i.label)}</h3><div class="variant">${esc(shortRef(i.current))}${target ? ` → <a href="${esc(i.target.url)}" target="_blank" rel="noopener">${esc(target)}</a>` : ''}${i.ahead ? ` · ${fr(i.ahead)} commits` : ''}</div></div></div>
+      ${i.error ? `<p class="why">${esc(i.error)}</p>` : ''}${unlocks}${models}${changes}
+      ${action ? `<div class="foot">${action}</div>` : ''}
+    </article>`;
+  }).join('');
+  const current = items.filter((i) => i.status === 'current');
+  const ok = current.length ? `<p class="why">À jour : ${current.map((i) => esc(i.label)).join(', ')}.</p>` : '';
+  const empty = !items.length ? `<p class="empty">Harn regarde une fois par jour si les moteurs installés ici ont une version plus récente.</p>` : '';
+  return `<div>${head}<div style="display:grid;gap:12px;margin-top:16px">${applying}${last}${empty}${rows ? `<div class="models">${rows}</div>` : ''}${ok}</div></div>`;
+}
+
 // ── Modèles d'images ───────────────────────────────────────
 // Leur description vient de /api/images, relue quand la liste ou les propositions changent ;
 // l'avancement, de l'état diffusé.
@@ -1276,6 +1308,7 @@ function renderModels() {
     ${sortBar()}
     <div class="models featured">${featured.map(([title, m]) => `<div class="feature"><div class="group-title"><h2>${title}</h2></div>${modelCard(m)}</div>`).join('')}</div>
     ${hubSection()}
+    ${enginesSection()}
     ${group('Compatibles', `${ok.length} modèles`, ok)}
     ${group('Hors de portée', 'le motif est sur chaque carte', no)}
   </div>`);
@@ -2092,6 +2125,13 @@ app.addEventListener('click', async (event) => {
     }
     if (action === 'cmd-close') { engineCmd = null; renderEngineCmd(); }
     if (action === 'cmd-copy' && engineCmd && !engineCmd.error) await copy(commandText(engineCmd, Boolean(button.dataset.share)), button.dataset.share ? 'Commande copiée, prête à partager' : 'Commande copiée');
+    if (action === 'engines-check') { await post('/api/engines/watch/check'); toast('Vérification des moteurs'); }
+    if (action === 'engine-update') {
+      const { id, label, target, count } = button.dataset;
+      if (!confirm(`Passer ${label} à ${target} ?\n\nC’est du code tiers que Harn va télécharger, compiler et exécuter. La nouvelle version est installée à côté de l’ancienne, puis ${Number(count) ? `${count === '1' ? 'le modèle qui s’en sert repasse' : `les ${count} modèles qui s’en servent repassent`} au banc (la carte est occupée pendant ce temps)` : 'elle servira aux prochains modèles'}. Si l’un échoue ou ralentit, l’ancienne version et ses réglages reviennent.`)) return;
+      await post('/api/engines/watch/apply', { id });
+      toast(`Mise à jour de ${label} lancée`);
+    }
     if (action === 'hub-check') { await post('/api/watch/check'); toast('Recherche des nouveautés sur Hugging Face'); }
     if (action === 'hub-dismiss') { await post('/api/watch/dismiss', { repo: button.dataset.repo }); toast('Ce modèle ne sera plus proposé'); }
     if (action === 'hub-install') {

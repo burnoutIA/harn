@@ -77,8 +77,11 @@ export function shapeRequest(body, model) {
       else if (levels.includes('none')) kwargs.reasoning_effort = 'none';
       else kwargs.enable_thinking = false;
     } else if (!kwargs.reasoning_effort) {
-      const effort = EFFORT[asked] ?? 'medium';
-      kwargs.reasoning_effort = effort === 'xhigh' && !levels.includes('xhigh') && levels.includes('high') ? 'high' : effort;
+      let effort = EFFORT[asked] ?? 'medium';
+      if (effort === 'xhigh' && !levels.includes('xhigh') && levels.includes('high')) effort = 'high';
+      // Sans « medium » (Qwen4 : xhigh, high, low, off ; son gabarit refuse le reste et prend high par défaut).
+      if (effort === 'medium' && levels.length && !levels.includes('medium') && levels.includes('high')) effort = 'high';
+      kwargs.reasoning_effort = effort;
     }
     shaped.chat_template_kwargs = kwargs;
     delete shaped.reasoning_effort;

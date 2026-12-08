@@ -409,35 +409,67 @@ export const MODELS = [
     evidence: { gpu: 'NVIDIA GeForce RTX 3090', tps4k: 84, note: 'strata-inkling 0.1.67 CUDA sm_86 (Strata 2af30cc), SQ-20, KV f16, 131k : 84 tok/s sans brouillon, 70 après 34k ; DSpark : 115 en code, 77 en prose ; préremplissage ~1 830 tok/s' },
   },
   {
-    // Inkling 2 Mini servi par Radiance (StillDeadcode, C++/HIP pour RDNA4, PR Tangenius/radiance#1,
-    // installRadianceNative), dans le conteneur .rad de gostar77 : experts NVFP4 tels que publiés,
-    // couches denses et tête en int8 tourné, brouillon DSpark 7, encodeur d'image bf16. Mesuré le
-    // 2026-11-26 sur une R9700 (code, réflexion coupée, 4 × 1 000 tokens) : 130 tok/s à vide, 127 à
-    // 45k, 115 à 99k, 118 à 162k, 104 à 231k ; sans brouillon ~87. Préremplissage ~5 200 tok/s à 45k.
-    // Banc d'intelligence de Harn (glouton), trois passages : 108, 117, 119. L'échantillonnage de la
-    // fiche (0,6 / 0,95 / 20) : la prémisse impossible « Valjean et d'Artagnan » repérée 3 fois sur 3,
-    // contre 0 sur 3 en glouton (qui invente un chapitre).
+    // Inkling 2 Mini servi par Radiance (StillDeadcode, C++/HIP pour RDNA4, 2.5.0, installRadianceNative), dans
+    // le conteneur .rad de l'auteur de Radiance : les 128 experts routés en IQR-V4 (quatre bits « trellis »
+    // calibrés GPTQ), l'attention en int8 tourné, le brouillon DFlash2 d'incoai (sept tokens par passe) et
+    // l'encodeur d'image bf16. KL moyen 0,0066 contre les poids publiés (97,6 % du premier choix).
+    // R9700, 2026-12-06, banc de Harn : 153 tok/s (code 156, prose 145, 149 à 35k), sans brouillon 77 ; IQ 118.
+    // Avant (2026-11-26, PR Tangenius/radiance#1) : le conteneur int8 + DSpark de gostar77, que la 2.5.0 ne
+    // sert plus (« DSpark drafter … is not served ») : 113 tok/s au banc, IQ 108-119.
     id: 'inkling-2-mini-radiance',
     name: 'Inkling 2 Mini',
-    variant: 'int8 + DSpark · Radiance',
-    tagline: 'Le MoE en boucle de Thinking Machines servi par Radiance, le moteur natif RDNA4 de StillDeadcode : 150k, la vision et le brouillon DSpark, ~115-130 tok/s en code et ~5 000 tok/s de lecture des prompts sur une R9700.',
+    variant: 'IQ4R-V4 + DFlash2 · Radiance',
+    tagline: 'Le MoE en boucle de Thinking Machines servi par Radiance, le moteur natif RDNA4 de StillDeadcode : 150k, la vision et le brouillon DFlash2.',
     engine: 'radiance-native',
-    repo: 'gostar77/inkling2-mini-i8-dspark-radiance',
+    repo: 'StillDeadcode/inkling-2-mini-iq4r-v4',
     files: [
-      { name: 'inkling2-mini-i8-vl-dspark.rad', bytes: 19_141_197_824, sha256: 'd31e9f78a71ae7b10929a2a294d342167339b611bb0ac17dcb19b8da9173b4d2' },
+      { name: 'inkling-2-mini-iq4r-v4.rad', bytes: 15_496_360_448, sha256: '1522e6d7e0432cd8308ba0478a969d678648d0245983d05e964caecb4b03dcc9' },
     ],
-    // Sur une R9700 : 17,4 Gio de poids et d'encodeur, le reste au cache KV int8 (~13 Gio, quatre
-    // conversations de 150k). Mesuré sur 32 Go seulement.
+    // Sur une R9700 : 14,4 Gio de conteneur, le reste au cache KV int8 (quatre conversations de 150k).
+    // Mesuré sur 32 Go seulement.
     needs: { vramGiB: 30, ramGiB: 32 },
     contextByVram: [[30, 153600]],
-    quality: 114,
+    quality: 118,
     paramsB: 26,
     reasoning: true,
     vision: true,
     moe: null,
     sampling: { temperature: 0.6, top_p: 0.95, top_k: 20, min_p: 0 },
     reasoningLevels: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
-    evidence: { gpu: 'AMD Radeon AI PRO R9700', tps4k: 129, note: 'Radiance d34cc35 (Tangenius/radiance#1) HIP gfx1201, ROCm 10.1, KV i8, DSpark 7 adaptatif, 150k : 115-130 tok/s en code jusqu’à 100k, ~105 à 230k ; préremplissage ~5 200 tok/s' },
+    evidence: { gpu: 'AMD Radeon AI PRO R9700', tps4k: 153, note: 'Radiance 2.5.0 + correctifs Spizzerp, HIP gfx1201, ROCm 10.1, KV i8, DFlash2 7 adaptatif, 150k : banc 153 tok/s (code 156, prose 145, 149 à 35k), sans brouillon 77 ; préremplissage ~5 500 tok/s ; IQ 118' },
+  },
+  {
+    // Qwen4-35B-A3B servi par Radiance 2.5.0 et les correctifs de Spizzerp (installRadianceNative), dans le
+    // conteneur .rad de davetha : experts en quatre bits « trellis » calibrés GPTQ (IQ4R-V4), entrées du tronc
+    // en 5 bits, le reste en int8 tourné, la tour de vision et la tête MTP gardées, le brouillon DFlash2 de
+    // RadixArk ajouté sans requantifier la base. La table n-gram (engram, 19 Gio) et l'embedding restent en
+    // RAM, épinglés. Mesuré le 2026-12-06 sur une R9700 (température 1, réflexion coupée) : ~319 tok/s en
+    // code, ~199 en prose, prompt de 19k lu à ~9 600 tok/s puis 210 tok/s ; vision juste ; IQ de Harn 124.
+    // La même machine sous llama.cpp RDNA Boosts (fiche qwen4-35b-a3b-gguf-ud-q5-k-xl) : 103 tok/s, IQ 124.
+    id: 'qwen4-35b-a3b-radiance',
+    name: 'Qwen4-35B-A3B',
+    variant: 'IQ4R-V4 + DFlash2 · Radiance',
+    tagline: 'Le MoE vision d’Alibaba (35B, 3B actifs) servi par Radiance, le moteur natif RDNA4 : 200k, la vision et le brouillon DFlash2, ~300 tok/s en code et ~9 600 tok/s de lecture des prompts sur une R9700.',
+    engine: 'radiance-native',
+    radianceArms: 'qwen4',
+    repo: 'davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2',
+    files: [
+      { name: 'qwen4-35b-a3b-iq4r-v4-df2.rad', bytes: 42_790_420_480, sha256: '4c352ed3c09b60c9f5846059f29b21cf05da381ecc34822845ef3a1cf98924d1' },
+    ],
+    // Sur une R9700 : 18,5 Gio de poids, 8,7 Gio de cache KV int8 (quatre conversations de 200k) ; en RAM,
+    // ~23 Gio épinglés (la table n-gram, l'embedding, les points de reprise des prompts).
+    needs: { vramGiB: 30, ramGiB: 48 },
+    contextByVram: [[30, 200000]],
+    quality: 124,
+    paramsB: 35,
+    reasoning: true,
+    vision: true,
+    mtp: true,
+    moe: { experts: 256, used: 8 },
+    sampling: { temperature: 1, top_p: 0.95, top_k: 20, min_p: 0 },
+    // Le gabarit de Qwen4 ne connaît que low, high (son défaut) et xhigh ; medium devient high (passerelle).
+    reasoningLevels: ['low', 'high', 'xhigh'],
+    evidence: { gpu: 'AMD Radeon AI PRO R9700', tps4k: 319, note: 'Radiance 2.5.0 + 6 correctifs Spizzerp, HIP gfx1201, ROCm 10.1, KV i8, DFlash2 + copies, 200k × 4 : code ~319 tok/s, prose ~199 (température 1) ; préremplissage ~9 600 tok/s' },
   },
   {
     // LFM3 1.7B de Liquid AI, point de contrôle QAD (distillé pour retrouver en Q4_0 la justesse du

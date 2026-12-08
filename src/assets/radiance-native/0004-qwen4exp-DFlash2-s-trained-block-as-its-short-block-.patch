@@ -1,0 +1,55 @@
+From ffcc962ca640128f3d0bcffc8cd2ccabff0884f7 Mon Sep 17 00:00:00 2001
+From: Spizzerp <spizzerp@noreply.codeberg.org>
+Date: Sat, 5 Dec 2026 16:23:31 +0100
+Subject: [PATCH 4/6] qwen4exp: DFlash2's trained block as its short block
+ under a wider window
+
+With --num-speculative-tokens above the checkpoint's trained block (15 on a
+block-8 DFlash2) the query pass ran at the wider block, where the drafter
+accepts less. The trained block is now also declared as the drafter's short
+block (rad_drafter_short_block), so --draft-short-from 1 keeps the query pass
+at its trained length while the verify window stays wide for prompt lookup
+(--draft-hybrid). Nothing changes at the trained block or without
+--draft-short-from.
+---
+ arch/qwen4exp_fp8/qwen4exp_fp8.cpp | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/arch/qwen4exp_fp8/qwen4exp_fp8.cpp b/arch/qwen4exp_fp8/qwen4exp_fp8.cpp
+index cb181c4e..318bb0a2 100644
+--- a/arch/qwen4exp_fp8/qwen4exp_fp8.cpp
++++ b/arch/qwen4exp_fp8/qwen4exp_fp8.cpp
+@@ -390,10 +390,20 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
+                 ctx->max_spec, (long long)dc.block, trained, trained - 1);
+         return RAD_E_UNSUPPORTED;
+     }
++    /* A window wider than the trained block (--num-speculative-tokens 15 on a block-8 checkpoint):
++     * the trained block is also declared as the drafter's short block, so --draft-short-from 1
++     * runs the query pass at the length it was trained at (seven proposals) while the verify
++     * window keeps the wider rows for prompt lookup (--draft-hybrid), whose copies run longer
++     * than a block. Without --draft-short-from the full block runs, as before. */
++    if (trained >= 2 && trained < dc.block) {
++        dc.short_block = 1;
++        dc.short_rows  = trained;
++    }
+     if (trained > 0 && trained != dc.block)
+         rad_note(b, "DFlash2 was trained at block_size %lld (%lld draft tokens) and runs at "
+-                    "%lld; it accepts less away from its trained block length",
+-                 trained, trained - 1, (long long)dc.block);
++                    "%lld; it accepts less away from its trained block length%s",
++                 trained, trained - 1, (long long)dc.block,
++                 dc.short_block ? " (its trained block is the short block: --draft-short-from 1)" : "");
+ 
+     const double escale = rad_meta_getf(meta, "draft.dflash_config.input_embedding_scale", 1.0);
+     const double omul   = rad_meta_getf(meta, "draft.dflash_config.output_multiplier", 1.0);
+@@ -499,6 +509,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
+         return RAD_E_FORMAT;
+     }
+     RAD_ARCH_TRY(rad_declare_drafter(b, &drf));
++    if (m.df.block_lo > 0) RAD_ARCH_TRY(rad_drafter_short_block(b, m.df.block_lo));
+ 
+     rad_note(b, "DFlash2 drafter: %lld layers at absolute %d..%d, %lld heads / %lld kv x %lld, "
+                 "ffn %lld, %s attention with a %lld-token window, %d tap(s) of the wide stream's "
+-- 
+2.56.0
+
