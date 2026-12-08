@@ -94,7 +94,7 @@ function radianceNativeRecipe(model, tuning, state) {
     `# Écrit par Harn pour ${model.id} (${arm.radianceNativeArm}).`,
     'server:', '  host: "127.0.0.1"', `  port: ${PORTS.radianceNative}`, '  api-key-env: RADIANCE_API_KEY', '  kernels: libr4d',
     'memory:', `  gpu-headroom-mib: ${HEADROOM_MIN_MIB}`,
-    'models:', `  ${model.id}:`, `    model: ${JSON.stringify(file)}`, '    tp: 1', '    kv-cache-dtype: i8', `    max-model-len: ${arm.context}`, '    max-num-seqs: 4',
+    'models:', `  ${model.id}:`, `    model: ${JSON.stringify(file)}`, '    tp: 1', '    kv-cache-dtype: i8', `    max-model-len: ${arm.context}`, `    max-num-seqs: ${arm.seqs ?? 4}`,
     ...(RADIANCE_DRAFTING[arm.drafting] ?? RADIANCE_DRAFTING.off),
     `    temp: ${s.temperature}`, `    top-p: ${s.top_p}`, `    top-k: ${s.top_k}`, `    min-p: ${s.min_p}`, '',
   ].join('\n');
@@ -111,6 +111,7 @@ function radianceNativeRecipe(model, tuning, state) {
     endpoint,
     health: `${endpoint}/health`,
     context: arm.context,
+    seqs: arm.seqs ?? 4,
   };
 }
 function challengeRecipe(model, runtime) {

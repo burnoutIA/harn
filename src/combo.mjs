@@ -10,11 +10,13 @@ import { peerById, peerModels, peerRoute, peersWithVoice } from './peers.mjs';
 import { exclusive, needMiB } from './placement.mjs';
 import { bus, getState, update } from './state.mjs';
 import { HEADROOM_MIN_MIB } from './tuner.mjs';
-import { allVoiceModels, startVoice, stopVoice, voiceActivity, voiceInstalledHere, voiceModelById } from './voice.mjs';
+import { allVoiceModels, containerHere, startVoice, stopVoice, voiceActivity, voiceHere, voiceInstalledHere, voiceModelById } from './voice.mjs';
 import { describeVoiceModel } from './voice-models.mjs';
+import { comboName, comboPresets, resolveCombo } from './combo-presets.mjs';
 
 // Un combo : deux modèles gardés ensemble sur la carte, un modèle de voix et un modèle de texte
-// (Qwen3-TTS + Qwen3.8-27B sur une 3090) ou deux modèles de texte. Hors combo, un modèle qu'on
+// (Qwen3-TTS + Qwen3.8-27B sur une 3090, Qwen3-TTS + Inkling 2 Mini sous Radiance sur une R9700) ou
+// deux modèles de texte. Hors combo, un modèle qu'on
 // appelle fait de la place en déchargeant les autres ; dans un combo, les deux sont réservés :
 // une demande qui aurait à les décharger est refusée (409), jamais servie à leurs dépens.
 //
@@ -36,13 +38,14 @@ const WAIT_MS = 120_000;
 const failure = (status, message, extra = {}) => Object.assign(new Error(message), { status, ...extra });
 const gb = (mib) => `${(mib / 1024).toFixed(1).replace('.', ',')} Go`;
 const k = (tokens) => `${Math.round(tokens / 1024)}k`;
-const nvidiaHere = () => getState().hardware?.primary?.vendor === 'nvidia';
 
 // Le réglage d'un modèle de texte : celui du banc, sinon celui de départ.
 function benchTuning(model) {
   const saved = getState().profiles[model.id]?.tuning;
-  return saved?.backend ? saved : startingTuning(model, getState().hardware);
+  return saved?.backend || (model.engine === 'radiance-native' && saved) ? saved : startingTuning(model, getState().hardware);
 }
+// Dans un combo, Radiance natif ne sert qu'une conversation (sharesCard) : il laisse le reste de la carte.
+const comboTuning = (model) => (model.engine === 'radiance-native' ? { ...benchTuning(model), seqs: 1 } : benchTuning(model));
 
 // Le cache réellement chargé (argument --cache-type-k).
 function loadedKv(id) {
@@ -50,11 +53,13 @@ function loadedKv(id) {
   return args.includes('--cache-type-k') ? args[args.indexOf('--cache-type-k') + 1] : null;
 }
 
-// Le contexte réellement chargé (argument -c, partagé entre ses sessions).
+// Le contexte réellement chargé (argument -c, partagé entre ses sessions ; sinon celui que le
+// moteur annonce, Radiance natif lisant le sien dans un fichier).
 function loadedContext(id) {
   const engine = getState().engines?.[id];
   const args = engine?.args ?? [];
-  return args.includes('-c') ? Math.floor(Number(args[args.indexOf('-c') + 1]) / (engine.slots ?? 1)) : null;
+  if (args.includes('-c')) return Math.floor(Number(args[args.indexOf('-c') + 1]) / (engine.slots ?? 1));
+  return engine?.context ?? null;
 }
 
 function member(id) {
@@ -73,15 +78,16 @@ export async function planCombo(ids, { minContext = null } = {}) {
   const members = ids.map(member);
   const voices = members.filter((m) => m.kind === 'voice');
   if (voices.length > 1) throw failure(400, 'Une seule voix à la fois : les modèles de voix partagent un seul moteur (vLLM-Omni)');
-  if (voices.length && !nvidiaHere()) throw failure(409, 'La voix ne tourne ici que sur une carte Nvidia');
+  if (voices.length && !voiceHere()) throw failure(409, 'La voix ne tourne ici que sur une carte Nvidia, ou une Radeon RDNA4 avec Podman');
   const floor = Math.max(FLOOR_CONTEXT, Number(minContext) || 0);
 
   const planned = members.map((m) => {
     if (m.kind === 'voice') {
-      const { needMiB: full, compact } = describeVoiceModel(m.model);
+      const { needMiB: full, compact } = describeVoiceModel(m.model, { rocm: containerHere() });
+      if (!full) throw failure(409, `${m.name} ne tourne pas sur cette carte : seul Qwen3-TTS est validé sur une Radeon`);
       return { id: m.id, kind: 'voice', name: m.name, needMiB: compact?.needMiB ?? full, compact: Boolean(compact) };
     }
-    const tuning = benchTuning(m.model);
+    const tuning = comboTuning(m.model);
     if (exclusive(m.model, tuning)) throw failure(409, `${m.name} se réserve toute la carte (${m.model.engine === 'llama' ? 'il déborde sur la mémoire du processeur' : `moteur ${m.model.engine}`}) : il ne peut pas la partager`);
     if ((tuning.context ?? 0) < floor) throw failure(409, `${m.name} n’a que ${k(tuning.context ?? 0)} de contexte retenu au banc, moins que les ${k(floor)} demandés`);
     return { id: m.id, kind: 'text', name: m.name, model: m.model, benchContext: tuning.context, tuning: { ...tuning, slots: undefined, context: tuning.context } };
@@ -170,7 +176,8 @@ async function run(ids, { minContext = null, idleMinutes = IDLE_MINUTES } = {}) 
     // autre contexte, un autre cache (ou plusieurs sessions) : il revient au contexte du plan.
     for (const id of loadedModels()) {
       const text = comboText(id);
-      if (text && loadedContext(id) === text.tuning.context && loadedKv(id) === (text.tuning.kv ?? null) && (getState().engines[id]?.slots ?? 1) === 1) continue;
+      const engine = getState().engines[id];
+      if (text && loadedContext(id) === text.tuning.context && loadedKv(id) === (text.tuning.kv ?? null) && (engine?.slots ?? 1) === 1 && (engine?.seqs ?? null) === (text.tuning.seqs ?? null)) continue;
       await waitIdle(id);
       await stopEngine(id);
     }
@@ -192,6 +199,13 @@ async function run(ids, { minContext = null, idleMinutes = IDLE_MINUTES } = {}) 
       s.combo.readyAt = Date.now();
       for (const m of s.combo.models) if (m.kind === 'text') m.context = loadedContext(m.id) ?? m.context;
     });
+    // Gardé dans la liste des combos de cette machine (combo-presets.mjs), avec ce qu'il a pris.
+    const name = comboName(ids);
+    update((s) => {
+      s.comboSaved ??= {};
+      const text = s.combo.models.find((m) => m.kind === 'text');
+      s.comboSaved[name] = { models: [...ids], at: new Date().toISOString(), minContext: minContext ?? null, context: text?.context ?? null, usedMiB: plan.budget.usedMiB, seconds: Math.round((Date.now() - since) / 1000) };
+    });
     const ready = `Combo prêt : ${plan.models.map((m) => m.name + (m.context ? ` (${k(loadedContext(m.id) ?? m.context)})` : '')).join(' + ')}`;
     console.log(`[harn] ${ready}`);
     bus.emit('toast', ready);
@@ -200,6 +214,20 @@ async function run(ids, { minContext = null, idleMinutes = IDLE_MINUTES } = {}) 
     if (getState().combo?.since === since) update((s) => { s.combo = { ...s.combo, status: 'error', error: error.message }; });
     throw error;
   }
+}
+
+// Le combo nommé, lancé s'il ne tient pas déjà la carte (appelé par son nom, combo-presets.mjs) :
+// celui qui démarre est attendu ; un autre combo en place le fait refuser (409), comme startCombo.
+export async function ensureCombo(ids, options = {}) {
+  const same = () => {
+    const c = getState().combo;
+    return c && c.models.length === ids.length && c.models.every((m) => ids.includes(m.id));
+  };
+  if (starting && same()) await starting;
+  if (same() && getState().combo.status === 'ready') return comboReport();
+  if (starting) await starting.catch(() => {});
+  if (same() && getState().combo.status === 'ready') return comboReport();
+  return startCombo(ids, options);
 }
 
 // Défaire le combo. unload : ses modèles quittent la carte ; sinon ils restent, sans réserve.
@@ -242,12 +270,14 @@ export function comboChoices() {
   const state = getState();
   const here = [
     ...Object.keys(state.models).filter((id) => state.models[id].installedAt && modelById(id))
-      .filter((id) => !exclusive(modelById(id), benchTuning(modelById(id))))
+      .filter((id) => !exclusive(modelById(id), comboTuning(modelById(id))))
       .map((id) => ({ id, name: member(id).name, kind: 'text' })),
-    ...(nvidiaHere() ? allVoiceModels().filter((m) => voiceInstalledHere(m.id)).map((m) => ({ id: m.id, name: m.name, kind: 'voice' })) : []),
+    ...(voiceHere() ? allVoiceModels().filter((m) => voiceInstalledHere(m.id) && describeVoiceModel(m, { rocm: containerHere() }).needMiB).map((m) => ({ id: m.id, name: m.name, kind: 'voice' })) : []),
   ];
   const machines = new Map();
   for (const m of peerModels()) {
+    // Un combo de là-bas (« a+b@pc2 ») n'est pas un modèle à combiner.
+    if (m.meta?.combo) continue;
     const peer = m.meta?.peer;
     if (!machines.has(peer)) machines.set(peer, { id: peer, name: peer, models: [] });
     machines.get(peer).models.push({ id: m.id, name: m.meta?.name ?? m.id, kind: 'text' });
@@ -334,6 +364,15 @@ export async function comboRequest(action, body = {}, { hopped = false } = {}) {
     return action === 'stop' ? remote(route, 'POST', '/combos/stop', { unload: body?.unload ?? true }) : remote(route, 'GET', '/combos');
   }
   if (action === 'stop') return stopCombo({ unload: body?.unload ?? true });
-  if (action === 'status') return comboReport();
+  // Un combo appelé par son nom (« a+b ») : lancé au besoin, avec le contexte minimal de sa fiche.
+  if (action === 'ensure') {
+    const found = resolveCombo(body?.name);
+    if (!found) throw failure(404, `« ${body?.name} » n’est pas un combo de cette machine`);
+    const preset = comboPresets().find((p) => p.id === found.name);
+    await ensureCombo(found.ids, { minContext: preset?.minContext ?? null, idleMinutes: IDLE_MINUTES });
+    return { name: found.name, members: found.members.map(({ id, kind }) => ({ id, kind })) };
+  }
+  // presets : les combos qu'on peut appeler par leur nom ici (combo-presets.mjs).
+  if (action === 'status') return { ...comboReport(), presets: comboPresets() };
   throw failure(404, 'Action inconnue');
 }

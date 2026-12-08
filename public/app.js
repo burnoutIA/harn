@@ -972,25 +972,34 @@ async function loadImageCatalog() {
   if (view === 'agents') renderAgents();
 }
 const gbFr = (value) => `${fr(value, value < 10 ? 1 : 0)} Go`;
-function imageModelRow(model) {
+// Une carte du même genre que celle d'un modèle de texte.
+function imageModelCard(model) {
   const entry = state.images?.models?.[model.id] ?? {};
   const parts = downloadsFor(`image:${model.id}:`).filter((d) => !d.done);
   const percent = parts.length && parts[0].total ? Math.round((parts[0].received / parts[0].total) * 100) : null;
   const working = state.images?.job?.model === model.id;
-  const status = entry.installing ? `<span class="hint">${esc(entry.detail ?? 'Installation')}${percent !== null ? ` · ${percent} %` : ''}</span>`
-    : entry.installedAt ? `<span class="live">${working ? 'génère une image' : 'installé'}</span><button class="btn ghost small" data-action="image-delete" data-id="${model.id}" title="Supprimer ses fichiers${model.custom ? ' et le retirer de la liste' : ''}" ${working ? 'disabled' : ''}>${icon.trash}</button>`
-    : `<button class="btn small" data-action="image-install" data-id="${model.id}">${entry.error ? 'Réessayer' : 'Installer'}</button>${model.custom ? `<button class="btn ghost small" data-action="image-delete" data-id="${model.id}" title="Retirer de la liste">${icon.trash}</button>` : ''}`;
-  const facts = [
-    `${gbFr(model.gigabytes)} à télécharger`,
-    `demande ${esc(model.needs)}${model.fits ? '' : ' (votre machine en a moins : ce sera lent, ou impossible)'}`,
-    model.edit ? 'sait retoucher une image' : null,
-    entry.lastSeconds ? `dernière image en ${fr(Math.round(entry.lastSeconds))} s` : null,
-    `licence ${esc(model.license)}`,
-  ].filter(Boolean).join(' · ');
-  return `<div class="image-model"><div><h3>${esc(model.name)}</h3><p>${esc(model.tagline)}</p>
-      <p class="hint">${facts}${model.custom ? ` · <a href="https://huggingface.co/${esc(model.repo)}" target="_blank" rel="noopener">dépôt</a>` : ''}</p>
-      ${entry.error && !entry.installing ? `<p class="hint bad">${esc(entry.error)}</p>` : ''}</div>
-    <div class="acts">${status}</div></div>`;
+  const badges = [];
+  if (working) badges.push('<span class="badge active">Génère une image</span>');
+  else if (entry.installedAt) badges.push('<span class="badge">Installé</span>');
+  if (!model.fits) badges.push('<span class="badge warn" title="Votre machine a moins de mémoire que ce modèle n’en demande : lent, ou impossible">Trop gros pour cette carte</span>');
+  if (model.edit) badges.push('<span class="badge" title="Sait retoucher une image qu’on lui donne">Retouche</span>');
+  if (model.custom) badges.push('<span class="badge">Ajouté par vous</span>');
+  const action = entry.installing ? `<div style="width:100%"><p class="why">${esc(entry.detail ?? 'Installation')}${percent !== null ? ` · ${percent} %` : ''}</p>${percent !== null ? `<div class="bar"><i style="width:${percent}%"></i></div>` : ''}</div>`
+    : entry.installedAt ? `<button class="btn ghost small" data-action="image-delete" data-id="${model.id}" title="Supprimer ses fichiers${model.custom ? ' et le retirer de la liste' : ''}" ${working ? 'disabled' : ''}>${icon.trash} Supprimer</button>`
+    : `<button class="btn" data-action="image-install" data-id="${model.id}">${icon.bolt} ${entry.error ? 'Réessayer' : 'Installer'}</button>${model.custom ? `<button class="btn ghost small" data-action="image-delete" data-id="${model.id}" title="Retirer de la liste">${icon.trash} Retirer</button>` : ''}`;
+  return `<article class="card model ${working ? 'active' : ''} ${!model.fits && !entry.installedAt ? 'off' : ''}">
+    ${badges.length ? `<div class="badges">${badges.join('')}</div>` : ''}
+    <div class="title-row"><div><h3>${esc(model.name)}</h3>${model.family ? `<div class="variant">${esc(model.family)}</div>` : ''}${model.repo ? `<a class="repo" href="https://huggingface.co/${esc(model.repo)}" target="_blank" rel="noopener" title="Voir le dépôt sur Hugging Face">${esc(model.repo)} ↗</a>` : ''}</div></div>
+    <p class="tagline">${esc(model.tagline ?? '')}</p>
+    <div class="facts">
+      <div><div class="k">Mémoire</div><div class="v ${model.fits ? '' : 'bad'}">${esc(String(model.needs).replace(/ Go.*/, ''))}<small>Go</small></div></div>
+      <div><div class="k">Téléchargement</div><div class="v">${fr(model.gigabytes, model.gigabytes < 10 ? 1 : 0)}<small>Go</small></div></div>
+      <div><div class="k">Dernière image</div>${entry.lastSeconds ? `<div class="v">${fr(Math.round(entry.lastSeconds))}<small>s</small></div>` : '<div class="v est">—</div>'}</div>
+    </div>
+    ${model.license ? `<p class="why">Licence ${esc(model.license)}</p>` : ''}
+    ${entry.error && !entry.installing ? `<div class="install-error"><p>${esc(entry.error)}</p></div>` : ''}
+    <div class="foot">${action}<span class="size">${gbFr(model.gigabytes)}</span></div>
+  </article>`;
 }
 function variantLabel(v) {
   return `${v.stem.split('/').pop()} · ${v.familyName} · ${v.quant} · ${gbFr(v.gigabytes)}${v.fits ? '' : ' · trop gros pour cette machine'}`;
@@ -1013,12 +1022,18 @@ function imageInspectBlock() {
       <div class="acts"><button class="btn primary small" data-action="image-add" data-repo="${esc(r.repo)}" data-file="${esc(v.file)}">Installer</button></div>
     </div>`;
 }
-function imageSuggestionRow(i) {
-  return `<div class="image-model suggestion"><div><h3>${esc(i.name)}</h3><p>${esc(i.familyName)}${i.edit ? ' · sait retoucher une image' : ''}</p>
-      <p class="hint">${esc(i.quant)} · ${gbFr(i.gigabytes)} à télécharger · demande ${fr(Math.ceil(i.needs.vramGiB))} Go de mémoire graphique · ♥ ${fr(i.likes)}${i.license ? ` · licence ${esc(i.license)}` : ''}</p></div>
-    <div class="acts"><button class="btn small" data-action="image-add" data-repo="${esc(i.repo)}" data-file="${esc(i.file)}">Installer</button>
-      <a class="btn ghost small" href="https://huggingface.co/${esc(i.repo)}" target="_blank" rel="noopener">Voir</a>
-      <button class="btn ghost small" data-action="image-hub-dismiss" data-repo="${esc(i.repo)}" title="Ne plus proposer ce modèle">Écarter</button></div></div>`;
+function imageSuggestionCard(i) {
+  return `<article class="card model hub">
+    <div class="badges"><span class="badge">♥ ${fr(i.likes)}</span>${i.edit ? '<span class="badge">Retouche</span>' : ''}</div>
+    <div class="title-row"><div><h3>${esc(i.name)}</h3><div class="variant">${esc(i.familyName)} · ${esc(i.quant)}</div><a class="repo" href="https://huggingface.co/${esc(i.repo)}" target="_blank" rel="noopener">${esc(i.repo)} ↗</a></div></div>
+    <div class="facts">
+      <div><div class="k">Mémoire</div><div class="v">${fr(Math.ceil(i.needs.vramGiB))}<small>Go</small></div></div>
+      <div><div class="k">Téléchargement</div><div class="v">${fr(i.gigabytes, i.gigabytes < 10 ? 1 : 0)}<small>Go</small></div></div>
+    </div>
+    ${i.license ? `<p class="why">Licence ${esc(i.license)}</p>` : ''}
+    <div class="foot"><button class="btn violet" data-action="image-add" data-repo="${esc(i.repo)}" data-file="${esc(i.file)}">${icon.bolt} Installer</button>
+      <button class="btn ghost small" data-action="image-hub-dismiss" data-repo="${esc(i.repo)}" title="Ne plus proposer ce modèle">Écarter</button></div>
+  </article>`;
 }
 // Trois zones : la liste (redessinée avec l'avancement), le dépôt analysé et les propositions.
 // Le formulaire reste hors de ces zones : ce qui est en train d'être tapé ne s'efface pas.
@@ -1027,13 +1042,13 @@ function renderImageModels() {
   if (!imageCatalog) return paint('image-models', '<p class="empty">Lecture…</p>');
   const w = imageCatalog.watch ?? {};
   const suggestions = imageCatalog.suggestions ?? [];
-  paint('image-models', imageCatalog.models.map(imageModelRow).join(''));
+  paint('image-models', imageCatalog.models.map(imageModelCard).join(''));
   const installed = imageCatalog.models.filter((m) => m.installed).length;
-  paint('image-count', installed ? `${installed} installé${installed > 1 ? 's' : ''}` : 'aucun installé');
+  paint('image-count', installed ? String(installed) : '');
   paint('image-inspect', imageInspectBlock());
   paint('image-hub', `<div class="group-title hub-head"><h2>Proposés pour votre carte</h2><span>${w.checking ? 'recherche en cours…' : w.checkedAt ? `vérifié ${daysAgo(w.checkedAt)} à ${clock(w.checkedAt)}` : 'pas encore vérifié'}</span>
       <button class="btn small ghost" data-action="image-hub-check" ${w.checking ? 'disabled' : ''}>Vérifier maintenant</button></div>
-    ${suggestions.length ? suggestions.map(imageSuggestionRow).join('') : `<p class="empty">${w.error ? `Hugging Face n’a pas répondu : ${esc(w.error)}` : w.checkedAt ? 'Rien de plus à proposer pour cette machine : les familles qui tiennent sur votre carte sont déjà dans la liste.' : 'Harn regarde une fois par jour les modèles d’images les plus appréciés sur Hugging Face, et ne garde que ceux qui tournent sur cette machine.'}</p>`}`);
+    ${suggestions.length ? `<div class="models">${suggestions.map(imageSuggestionCard).join('')}</div>` : `<p class="empty">${w.error ? `Hugging Face n’a pas répondu : ${esc(w.error)}` : w.checkedAt ? 'Rien de plus à proposer pour cette machine : les familles qui tiennent sur votre carte sont déjà dans la liste.' : 'Harn regarde une fois par jour les modèles d’images les plus appréciés sur Hugging Face, et ne garde que ceux qui tournent sur cette machine.'}</p>`}`);
 }
 
 // ── Modèles de voix ────────────────────────────────────────
@@ -1052,28 +1067,42 @@ async function loadVoiceCatalog() {
   if (view === 'agents') renderAgents();
 }
 const voiceKindText = (m) => (m.kind === 'clone' ? 'imite la voix d’un extrait que vous fournissez' : m.kind === 'preset' ? `voix : ${m.voices.join(', ')}` : 'genre de voix non pris en charge');
-function voiceModelRow(m, report) {
+function voiceModelCard(m, report) {
   const working = report.running === m.id;
-  const live = working ? (report.status === 'ready' ? 'en marche' : report.status === 'starting' ? 'démarre…' : null) : null;
-  const status = m.installing ? `<span class="hint">${esc(m.detail ?? 'Installation')}</span>`
-    : m.installed ? `${live ? `<span class="live">${live}</span>` : '<span class="live">installé</span>'}
-        ${working && report.status === 'ready' ? '<button class="btn ghost small" data-action="voice-stop">Arrêter</button>' : `<button class="btn ghost small" data-action="voice-start" data-id="${esc(m.id)}" ${report.status === 'starting' ? 'disabled' : ''}>Démarrer</button>`}
-        <button class="btn ghost small" data-action="voice-delete" data-id="${esc(m.id)}" title="Supprimer ses fichiers${m.custom ? ' et le retirer de la liste' : ''}" ${working && report.status === 'starting' ? 'disabled' : ''}>${icon.trash}</button>`
-    : report.canInstall ? `<button class="btn small" data-action="voice-install" data-id="${esc(m.id)}">${m.error ? 'Réessayer' : 'Installer'}</button>${m.custom ? `<button class="btn ghost small" data-action="voice-delete" data-id="${esc(m.id)}" title="Retirer de la liste">${icon.trash}</button>` : ''}`
-    : '';
+  const status = working ? report.status : null;
   const lentBy = (report.remote ?? []).filter((r) => r.models.some((x) => x.id === m.id)).map((r) => r.peer);
-  const facts = [
-    `${gbFr(m.gigabytes)} à télécharger`,
-    m.needMiB ? `~${fr(Math.round(m.needMiB / 1024))} Go de mémoire graphique en marche${m.fits ? '' : ' (plus que votre carte)'}` : null,
-    voiceKindText(m),
-    m.license ? `licence ${esc(m.license)}` : null,
-    lentBy.length ? `prêté par ${lentBy.map(esc).join(', ')}` : null,
-  ].filter(Boolean).join(' · ');
-  return `<div class="image-model"><div><h3>${esc(m.name)}</h3><p>${esc(m.tagline ?? '')}</p>
-      <p class="hint">${facts} · <a href="https://huggingface.co/${esc(m.repo)}" target="_blank" rel="noopener">dépôt</a></p>
-      ${m.error && !m.installing ? `<p class="hint bad">${esc(m.error)}</p>` : ''}
-      ${working && report.status === 'error' && report.error ? `<p class="hint bad">${esc(report.error)}</p>` : ''}</div>
-    <div class="acts">${status}</div></div>`;
+  const chosen = report.choice?.model === m.id;
+  const badges = [];
+  if (status === 'ready') badges.push('<span class="badge active">En marche</span>');
+  else if (status === 'starting') badges.push('<span class="badge active">Démarre…</span>');
+  else if (m.installed) badges.push('<span class="badge">Installé</span>');
+  if (chosen) badges.push('<span class="badge upgrade" title="La voix que disent les agents">Voix des agents</span>');
+  if (!m.needMiB && report.canInstall) badges.push('<span class="badge warn">Pas validé sur cette carte</span>');
+  else if (m.needMiB && !m.fits) badges.push('<span class="badge warn">Plus gros que votre carte</span>');
+  for (const peer of lentBy) badges.push(`<span class="badge" title="Une autre machine Harn reliée le fait tourner pour celle-ci">Prêté par ${esc(peer)}</span>`);
+  if (m.custom) badges.push('<span class="badge">Ajouté par vous</span>');
+  const action = m.installing ? `<p class="why">${esc(m.detail ?? 'Installation')}</p>`
+    : m.installed ? `${working && status === 'ready' ? '<button class="btn" data-action="voice-stop">Arrêter</button>' : `<button class="btn primary" data-action="voice-start" data-id="${esc(m.id)}" ${report.status === 'starting' ? 'disabled' : ''}>Démarrer</button>`}
+        <button class="btn ghost small" data-action="voice-delete" data-id="${esc(m.id)}" title="Supprimer ses fichiers${m.custom ? ' et le retirer de la liste' : ''}" ${working && status === 'starting' ? 'disabled' : ''}>${icon.trash} Supprimer</button>`
+    : report.canInstall && !m.needMiB ? '<p class="why">Pas encore validé sur cette carte : il s’installe sur une autre machine Harn reliée, qui le prête.</p>'
+    : report.canInstall ? `<button class="btn" data-action="voice-install" data-id="${esc(m.id)}">${icon.bolt} ${m.error ? 'Réessayer' : 'Installer'}</button>${m.custom ? `<button class="btn ghost small" data-action="voice-delete" data-id="${esc(m.id)}" title="Retirer de la liste">${icon.trash} Retirer</button>` : ''}`
+    : '';
+  const kind = m.kind === 'clone' ? 'Clonage' : m.kind === 'preset' ? `${m.voices.length} voix` : '—';
+  const off = !m.installed && !lentBy.length && (!report.canInstall || !m.needMiB || !m.fits);
+  return `<article class="card model ${status === 'ready' || status === 'starting' ? 'active' : ''} ${off ? 'off' : ''}">
+    ${badges.length ? `<div class="badges">${badges.join('')}</div>` : ''}
+    <div class="title-row"><div><h3>${esc(m.name)}</h3>${m.familyName ? `<div class="variant">${esc(m.familyName)}</div>` : ''}<a class="repo" href="https://huggingface.co/${esc(m.repo)}" target="_blank" rel="noopener" title="Voir le dépôt sur Hugging Face">${esc(m.repo)} ↗</a>${m.installed ? `<button class="model-id" data-action="copy-text" data-text="${esc(m.id)}" title="Le nom à mettre dans le champ « model » de /v1/audio/speech · cliquer pour copier">${icon.copy}<span>${esc(m.id)}</span></button>` : ''}</div></div>
+    <p class="tagline">${esc(m.tagline ?? '')}</p>
+    <div class="facts">
+      <div title="Mémoire graphique prise en marche"><div class="k">Mémoire</div>${m.needMiB ? `<div class="v ${m.fits ? '' : 'bad'}">~${fr(m.needMiB / 1024, 1)}<small>Go</small></div>` : '<div class="v est">—</div>'}</div>
+      <div><div class="k">Téléchargement</div><div class="v">${fr(m.gigabytes, m.gigabytes < 10 ? 1 : 0)}<small>Go</small></div></div>
+      <div title="${esc(voiceKindText(m))}"><div class="k">Voix</div><div class="v" style="font-size:calc(14px * var(--fs))">${esc(kind)}</div></div>
+    </div>
+    <p class="why">${esc(voiceKindText(m))}${m.license ? ` · licence ${esc(m.license)}` : ''}</p>
+    ${m.error && !m.installing ? `<div class="install-error"><p>${esc(m.error)}</p></div>` : ''}
+    ${working && status === 'error' && report.error ? `<div class="install-error"><p>${esc(report.error)}</p></div>` : ''}
+    <div class="foot">${action}<span class="size">${gbFr(m.gigabytes)}</span></div>
+  </article>`;
 }
 // Les modèles qu'on peut faire parler : ceux d'ici, puis ceux des machines reliées.
 function voiceChoices(report) {
@@ -1084,7 +1113,7 @@ function voiceChoices(report) {
 }
 function voiceSelectBlock(report) {
   const choices = voiceChoices(report);
-  if (!choices.length) return `<p class="hint">${report.canInstall ? 'Installez un modèle de voix ci-dessus : il deviendra la voix des agents.' : 'Cette machine n’a pas de carte Nvidia : installez un modèle de voix dans le Harn d’une machine qui en a une, puis reliez-la (« Autres machines Harn », dans la vue Machine). Elle prêtera sa voix.'}</p>`;
+  if (!choices.length) return `<p class="hint">${report.canInstall ? 'Installez un modèle de voix ci-dessus : il deviendra la voix des agents.' : 'Cette machine n’a ni carte Nvidia ni Radeon RDNA4 avec Podman : installez un modèle de voix dans le Harn d’une machine qui en a une, puis reliez-la (« Autres machines Harn », dans la vue Machine). Elle prêtera sa voix.'}</p>`;
   const c = report.choice ?? {};
   const current = choices.find((m) => m.id === c.model) ?? choices[0];
   const voices = current.kind === 'preset' ? current.voices.map((v) => [v, v]) : report.samples.map((x) => [x.id, x.name]);
@@ -1112,9 +1141,9 @@ function renderVoiceModels() {
   const report = voiceCatalog;
   const installed = report.models.filter((m) => m.installed).length;
   const lent = (report.remote ?? []).reduce((n, r) => n + r.models.length, 0);
-  paint('voice-count', [installed ? `${installed} installé${installed > 1 ? 's' : ''}` : 'aucun installé', lent ? `${lent} prêté${lent > 1 ? 's' : ''}` : null].filter(Boolean).join(' · '));
+  paint('voice-count', installed + lent ? String(installed + lent) : '');
   const failed = report.status === 'error' && report.error && !report.running ? `<p class="hint bad">${esc(report.error)}</p>` : '';
-  paint('voice-models', `${failed}${report.canInstall ? '' : '<p class="hint">vLLM-Omni ne tourne ici qu’avec une carte Nvidia : les modèles s’installent sur une autre machine Harn reliée à celle-ci, qui les prête.</p>'}${report.models.map((m) => voiceModelRow(m, report)).join('')}`);
+  paint('voice-models', `${failed}${report.canInstall ? '' : '<p class="hint">vLLM-Omni ne tourne ici qu’avec une carte Nvidia, ou une Radeon RDNA4 avec Podman : les modèles s’installent sur une autre machine Harn reliée à celle-ci, qui les prête.</p>'}<div class="models">${report.models.map((m) => voiceModelCard(m, report)).join('')}</div>`);
   paint('voice-select', voiceSelectBlock(report));
   paint('voice-samples', voiceSampleRows(report));
   paint('voice-add-status', voiceAdding?.error ? `<p class="hint bad">${esc(voiceAdding.error)}</p>` : '');
@@ -1126,6 +1155,8 @@ function renderVoiceModels() {
 // combiner viennent de /api/combo (relu quand les modèles installés changent, et chaque minute
 // pour ceux des autres machines).
 let comboChoicesList = null;
+// Les combos qu'on appelle par leur nom (« texte+voix ») : mesurés pour cette carte ou déjà lancés ici.
+let comboPresetsList = [];
 let comboChoicesKey = null;
 let comboPlanShown = null; // { plan } ou { error }
 let comboBusy = false;
@@ -1135,6 +1166,7 @@ async function loadComboChoices() {
   const report = await fetch('/api/combo').then((r) => r.json()).catch(() => null);
   if (!report?.choices) return;
   comboChoicesList = report.choices;
+  comboPresetsList = report.presets ?? [];
   if (view === 'models') renderCombo();
 }
 const comboGb = (mib) => `${fr(mib / 1024, 1)} Go`;
@@ -1142,14 +1174,45 @@ const comboK = (tokens) => `${Math.round(tokens / 1024)}k`;
 function comboMembers(models) {
   return models.map((m) => `${esc(m.name)} (${m.kind === 'voice' ? `voix${m.compact ? ' compacte, fp8' : ''}` : `${comboK(m.context ?? 0)} de contexte${m.benchContext && m.benchContext !== m.context ? ` au lieu de ${comboK(m.benchContext)}` : ''}`}, ${comboGb(m.needMiB ?? 0)})`).join(' + ');
 }
+const comboStatusText = { starting: 'Démarre…', ready: 'En marche', error: 'Échec' };
 function comboRow(combo, where, machine) {
-  const label = { starting: 'démarre…', ready: 'en marche', error: 'échec' }[combo.status] ?? combo.status;
   const b = combo.budget;
-  return `<div class="image-model"><div><h3>Combo ${where}</h3>
-      <p>${comboMembers(combo.models ?? [])}</p>
-      ${b ? `<p class="hint">${comboGb(b.usedMiB)} prévus sur ${comboGb(b.availableMiB)} disponibles (carte de ${comboGb(b.totalMiB)}, bureau et marge déduits) · ${combo.idleMinutes ? `s’arrête après ${combo.idleMinutes} min sans requête` : 'gardé jusqu’à son arrêt'}</p>` : ''}
-      ${combo.error ? `<p class="hint bad">${esc(combo.error)}</p>` : ''}</div>
-    <div class="acts"><span class="live">${label}</span><button class="btn ghost small" data-action="combo-stop" ${machine ? `data-id="${esc(machine)}"` : ''} title="Décharge ses deux modèles">${combo.status === 'error' ? 'Effacer' : 'Arrêter'}</button></div></div>`;
+  const text = (combo.models ?? []).find((m) => m.kind !== 'voice');
+  return `<article class="card model ${combo.status === 'error' ? '' : 'active'}">
+    <div class="badges"><span class="badge ${combo.status === 'error' ? 'warn' : 'active'}">${comboStatusText[combo.status] ?? esc(combo.status)}</span><span class="badge">${where}</span></div>
+    <div class="title-row"><div><h3>${(combo.models ?? []).map((m) => esc(m.name)).join(' + ')}</h3></div></div>
+    <p class="tagline">${comboMembers(combo.models ?? [])}</p>
+    <div class="facts">
+      <div><div class="k">Contexte</div>${text?.context ? `<div class="v">${comboK(text.context)}</div>` : '<div class="v est">—</div>'}</div>
+      <div><div class="k">Prévu</div>${b ? `<div class="v">${fr(b.usedMiB / 1024, 1)}<small>Go</small></div>` : '<div class="v est">—</div>'}</div>
+      <div><div class="k">Disponible</div>${b ? `<div class="v">${fr(b.availableMiB / 1024, 1)}<small>Go</small></div>` : '<div class="v est">—</div>'}</div>
+    </div>
+    <p class="why">${combo.idleMinutes ? `S’arrête après ${combo.idleMinutes} min sans requête` : 'Gardé jusqu’à son arrêt'}${b ? ` · carte de ${comboGb(b.totalMiB)}, bureau et marge déduits` : ''}</p>
+    ${combo.error ? `<div class="install-error"><p>${esc(combo.error)}</p></div>` : ''}
+    <div class="foot"><button class="btn ghost" data-action="combo-stop" ${machine ? `data-id="${esc(machine)}"` : ''} title="Décharge ses deux modèles">${icon.power} ${combo.status === 'error' ? 'Effacer' : 'Arrêter'}</button></div>
+  </article>`;
+}
+function comboPresetCard(p) {
+  const running = state.combo && p.models.every((m) => (state.combo.models ?? []).some((x) => x.id === m.id));
+  const badges = [];
+  if (running) badges.push(`<span class="badge active">${comboStatusText[state.combo.status] ?? 'En marche'}</span>`);
+  if (p.measured) badges.push('<span class="badge upgrade" title="Essayé et mesuré sur ce modèle de carte">Mesuré sur cette carte</span>');
+  else if (p.last) badges.push('<span class="badge">Déjà lancé ici</span>');
+  if (p.models.some((m) => m.kind === 'voice')) badges.push('<span class="badge">Texte + voix</span>');
+  if (p.vision) badges.push(`<span class="badge icon" title="Vision : comprend les images" aria-label="Vision : comprend les images">${icon.eye}</span>`);
+  const context = p.last?.context ?? p.context;
+  return `<article class="card model ${running ? 'active' : ''}">
+    <div class="badges">${badges.join('')}</div>
+    <div class="title-row"><div><h3>${esc(p.name)}</h3><div class="variant">${p.models.map((m) => (m.kind === 'voice' ? 'voix' : 'texte')).join(' + ')}</div><button class="model-id" data-action="copy-text" data-text="${esc(p.id)}" title="Le nom à mettre dans le champ « model » : la requête lance le combo s’il ne tourne pas · cliquer pour copier">${icon.copy}<span>${esc(p.id)}</span></button></div></div>
+    ${p.note ? `<p class="tagline">${esc(p.note)}</p>` : ''}
+    <div class="facts">
+      <div title="Contexte du modèle de texte dans le combo"><div class="k">Contexte</div>${context ? `<div class="v">${comboK(context)}</div>` : '<div class="v est">—</div>'}</div>
+      <div title="Mémoire graphique prévue pour les deux modèles"><div class="k">Mémoire</div>${p.last?.usedMiB ? `<div class="v">${fr(p.last.usedMiB / 1024, 1)}<small>Go</small></div>` : '<div class="v est">—</div>'}</div>
+      <div title="Temps du dernier démarrage ici"><div class="k">Prêt en</div>${p.last?.seconds ? `<div class="v">${fr(p.last.seconds)}<small>s</small></div>` : '<div class="v est">—</div>'}</div>
+    </div>
+    ${p.last ? `<p class="why">Dernier lancement ici ${daysAgo(p.last.at)} à ${clock(p.last.at)}</p>` : ''}
+    <div class="foot">${running ? `<button class="btn ghost" data-action="combo-stop" title="Décharge ses deux modèles">${icon.power} Arrêter</button>` : `<button class="btn primary" data-action="combo-preset" data-id="${esc(p.id)}" ${comboBusy || state.combo ? 'disabled' : ''}>${icon.power} Lancer</button>`}</div>
+  </article>`;
 }
 function comboOptions(choices, selected) {
   const option = (m) => `<option value="${esc(m.id)}" ${m.id === selected ? 'selected' : ''}>${m.kind === 'voice' ? '🔊 ' : ''}${esc(m.name)}</option>`;
@@ -1159,8 +1222,9 @@ function renderCombo() {
   if (!comboChoicesList || comboChoicesKey !== comboKey()) loadComboChoices();
   const remote = state.comboRemote ?? [];
   const rows = [...(state.combo ? [comboRow(state.combo, 'sur cette machine', null)] : []), ...remote.map((r) => comboRow(r.combo, `sur ${esc(r.peer)}`, r.peerId))];
-  paint('combo-count', rows.length ? `${rows.length} en cours` : 'aucun');
-  paint('combo-current', rows.join('') || '<p class="hint">Aucun combo en cours.</p>');
+  paint('combo-count', rows.length ? `${rows.length} en marche` : comboPresetsList.length ? String(comboPresetsList.length) : '');
+  paint('combo-current', rows.length ? `<div class="models">${rows.join('')}</div>` : '<p class="hint">Aucun combo en cours.</p>');
+  paint('combo-presets', comboPresetsList.length ? `<div class="models">${comboPresetsList.map(comboPresetCard).join('')}</div>` : '<p class="hint">Aucun combo prêt pour cette carte : un combo lancé ici avec succès s’y ajoute.</p>');
   if (!comboChoicesList) return paint('combo-form', '<p class="empty">Lecture…</p>');
   const value = (id) => document.getElementById(id)?.value ?? '';
   const min = value('combo-min');
@@ -1219,10 +1283,23 @@ function sortBar() {
   </div>`;
 }
 
+const MODEL_TABS = [['text', 'Texte'], ['images', 'Images'], ['voice', 'Voix'], ['combo', 'Combos']];
+let modelTab = (() => { try { return localStorage.getItem('harn.models-tab') ?? 'text'; } catch { return 'text'; } })();
+if (!MODEL_TABS.some(([key]) => key === modelTab)) modelTab = 'text';
+// Changer d'onglet ne redessine rien : les panneaux restent montés (et ce qui est tapé dans leurs formulaires).
+function showModelTab(key) {
+  modelTab = key;
+  try { localStorage.setItem('harn.models-tab', key); } catch {}
+  for (const b of app.querySelectorAll('[data-action="models-tab"]')) { const on = b.dataset.id === key; b.classList.toggle('on', on); b.setAttribute('aria-selected', String(on)); }
+  for (const panel of app.querySelectorAll('[data-panel]')) panel.hidden = panel.dataset.panel !== key;
+}
+const tabPanel = (key, html) => `<div class="tab-panel image-models" data-panel="${key}" role="tabpanel" ${modelTab === key ? '' : 'hidden'}>${html}</div>`;
+
 function renderModels() {
   mount('models', `<div class="view">
     <div class="view-head"><div><h1>Modèles</h1><p>Pour chacun, ce que votre machine en tire : contexte qui tient sur la carte, vitesse attendue à 100k, intelligence.</p></div></div>
-    <div id="gpu-banner"></div>
+    <div class="model-tabs" role="tablist" aria-label="Genres de modèles">${MODEL_TABS.map(([key, label]) => `<button type="button" role="tab" data-action="models-tab" data-id="${key}" class="${modelTab === key ? 'on' : ''}" aria-selected="${modelTab === key}">${label}<span id="${key === 'text' ? 'text' : key === 'images' ? 'image' : key}-count" class="count"></span></button>`).join('')}</div>
+    ${tabPanel('text', `<div id="gpu-banner"></div>
     <section class="card add-model">
       <div><h2>Ajouter un modèle depuis Hugging Face</h2><p>Collez l’adresse d’un dépôt GGUF. pi agent l’analyse pour votre carte, vous propose la meilleure version, puis Harn la télécharge, la règle et teste son intelligence.</p></div>
       <form class="add-form" data-form="add-model">
@@ -1230,40 +1307,34 @@ function renderModels() {
         <button class="btn primary" type="submit">${icon.terminal} Installer avec pi</button>
       </form>
     </section>
-    <details class="card image-models">
-      <summary><span class="label">Images</span><span id="image-count" class="count"></span><span class="chevron" aria-hidden="true"></span></summary>
-      <div class="image-body">
-      <p class="intro">Un agent dont la case « Images » est cochée peut générer et retoucher des images. La carte graphique passe au modèle d’images le temps de l’image, puis revient au modèle de texte.</p>
-      <div id="image-models" class="image-list"></div>
-      <div class="image-add">
+    <div id="models-body"></div>`)}
+    ${tabPanel('images', `      <p class="intro">Un agent dont la case « Images » est cochée peut générer et retoucher des images. La carte graphique passe au modèle d’images le temps de l’image, puis revient au modèle de texte.</p>
+      <div id="image-models" class="models"></div>
+      <section class="card image-add">
         <div><h3>Ajouter un modèle d’images depuis Hugging Face</h3><p>Collez l’adresse d’un dépôt GGUF (FLUX, Qwen-Image, Z-Image, Chroma, Krea 2, ERNIE-Image…). Harn reconnaît la famille, prend la version qui tient sur votre carte et ajoute ce qui va avec.</p></div>
         <form class="add-form" data-form="add-image">
           <input id="image-url" type="url" placeholder="https://huggingface.co/auteur/modele-image-GGUF" autocomplete="off" spellcheck="false" required>
           <button class="btn" type="submit">Analyser</button>
         </form>
         <div id="image-inspect"></div>
-      </div>
-      <div id="image-hub" class="image-list"></div>
-      </div>
-    </details>
-    <details class="card image-models">
-      <summary><span class="label">Voix</span><span id="voice-count" class="count"></span><span class="chevron" aria-hidden="true"></span></summary>
-      <div class="image-body">
-      <p class="intro">Un agent dont la case « Voix » est cochée répond en messages vocaux sur Telegram (<code>/parler</code>). Tous les modèles de voix passent par vLLM-Omni ; un seul tourne à la fois, à côté du modèle de texte, et s’arrête après un quart d’heure sans rien dire.</p>
-      <div id="voice-models" class="image-list"></div>
-      <div class="image-add">
+      </section>
+      <div id="image-hub" class="image-list hub-list"></div>
+`)}
+    ${tabPanel('voice', `      <p class="intro">Un agent dont la case « Voix » est cochée répond en messages vocaux sur Telegram (<code>/parler</code>). Tous les modèles de voix passent par vLLM-Omni ; un seul tourne à la fois, à côté du modèle de texte, et s’arrête après un quart d’heure sans rien dire.</p>
+      <div id="voice-models"></div>
+      <section class="card image-add">
         <div><h3>Ajouter un modèle de voix depuis Hugging Face</h3><p>Collez l’adresse d’un dépôt Qwen3-TTS (Base, CustomVoice, ou un réglage fin) ou Voxtral TTS. Harn reconnaît la famille et l’installe avec le même moteur.</p></div>
         <form class="add-form" data-form="add-voice">
           <input id="voice-url" type="url" placeholder="https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice" autocomplete="off" spellcheck="false" required>
           <button class="btn" type="submit">Ajouter</button>
         </form>
         <div id="voice-add-status"></div>
-      </div>
-      <div class="image-add">
+      </section>
+      <section class="card image-add">
         <div><h3>Voix des agents</h3><p>Le modèle et la voix que disent tous les agents dont la case « Voix » est cochée.</p></div>
         <div id="voice-select"></div>
-      </div>
-      <div class="image-add">
+      </section>
+      <section class="card image-add">
         <div><h3>Voix clonées</h3><p>Pour un modèle qui imite une voix (Qwen3-TTS Base) : un extrait et ce qui y est dit. Il part avec chaque demande, même vers une autre machine. N’imitez que votre voix, ou celle de quelqu’un qui vous l’a permis.</p></div>
         <div id="voice-samples" class="image-list"></div>
         <form class="voice-sample-form" data-form="voice-sample">
@@ -1273,27 +1344,25 @@ function renderModels() {
           <textarea id="voice-sample-text" maxlength="2000" placeholder="Ce qui est dit dans l’extrait, mot pour mot (conseillé : sans, seul le timbre est imité)" spellcheck="false" aria-label="Transcription de l’extrait"></textarea>
           <button class="btn small" type="submit">Ajouter la voix</button>
         </form>
-      </div>
-      </div>
-    </details>
-    <details class="card image-models">
-      <summary><span class="label">Combo</span><span id="combo-count" class="count"></span><span class="chevron" aria-hidden="true"></span></summary>
-      <div class="image-body">
-      <p class="intro">Deux modèles gardés ensemble sur une même carte : un modèle de texte et la voix, ou deux modèles de texte. Harn calcule la place de chacun et le plus grand contexte qui tient, puis les charge. Tant que le combo tient, une demande qui obligerait à les décharger est refusée. Les modèles d’une autre machine reliée (« · pc2 ») font un combo sur sa carte à elle.</p>
+      </section>
+`)}
+    ${tabPanel('combo', `      <p class="intro">Deux modèles gardés ensemble sur une même carte : un modèle de texte et la voix, ou deux modèles de texte. Harn calcule la place de chacun et le plus grand contexte qui tient, puis les charge. Tant que le combo tient, une demande qui obligerait à les décharger est refusée. Les modèles d’une autre machine reliée (« · pc2 ») font un combo sur sa carte à elle.</p>
       <div id="combo-current" class="image-list"></div>
-      <div class="image-add">
+      <div class="group-title"><h2>Combos prêts</h2></div>
+      <p class="intro">Appelés par leur nom, comme un modèle (dans <code>/v1/models</code> et pi) : ils se lancent à la première requête, servie par leur modèle de texte, ou par leur voix pour <code>/v1/audio</code>. Rien ne reste chargé : ils repartent après 10 minutes sans requête.</p>
+      <div id="combo-presets" class="image-list"></div>
+      <section class="card image-add">
         <div><h3>Lancer un combo</h3><p>« Prévoir » fait le calcul sans rien charger. Le réglage du modèle de texte reste celui du banc, seul son contexte change, le temps du combo. Sans requête pendant un quart d’heure, le combo s’arrête et rend la carte, sauf s’il est gardé.</p></div>
         <div id="combo-form"></div>
         <div id="combo-plan"></div>
-      </div>
-      </div>
-    </details>
-    <div id="models-body"></div>
+      </section>
+`)}
   </div>`);
   renderImageModels();
   renderVoiceModels();
   renderCombo();
   paint('gpu-banner', gpuBanner());
+  paint('text-count', String(catalog.filter((m) => state.models[m.id]?.installedAt).length || ''));
   const byQuality = (a, b) => (b.quality ?? 0) - (a.quality ?? 0);
   const mine = sortModels(catalog.filter((m) => state.models[m.id]?.installedAt || state.active?.modelId === m.id), byQuality);
   const upgrade = catalog.filter((m) => !mine.includes(m) && state.plan?.upgradeModel === m.id);
@@ -1603,7 +1672,7 @@ function voiceBlock(agent) {
   const c = report?.choice;
   let body;
   if (!report) body = '<p class="hint">Lecture…</p>';
-  else if (!c) body = `<p class="hint">${report.canInstall ? 'Aucun modèle de voix installé : la vue Modèles (section Voix) en propose.' : 'Pas de voix ici (vLLM-Omni demande une carte Nvidia) ni sur une machine reliée : installez un modèle de voix dans le Harn d’une machine qui en a une, puis reliez-la à celle-ci.'}</p>`;
+  else if (!c) body = `<p class="hint">${report.canInstall ? 'Aucun modèle de voix installé : l’onglet Voix de la vue Modèles en propose.' : 'Pas de voix ici (vLLM-Omni demande une carte Nvidia ou une Radeon RDNA4) ni sur une machine reliée : installez un modèle de voix dans le Harn d’une machine qui en a une, puis reliez-la à celle-ci.'}</p>`;
   else {
     const sample = c.kind === 'clone' ? report.samples.find((x) => x.id === c.voice) : null;
     const voice = c.kind === 'clone' ? (sample ? `la voix clonée « ${esc(sample.name)} »` : '<span class="bad">aucune voix clonée choisie</span>') : `la voix ${esc(c.voice ?? '?')}`;
@@ -1611,7 +1680,7 @@ function voiceBlock(agent) {
     const running = c.where ? lent?.running === c.model && lent?.status === 'ready' : report.running === c.model && report.status === 'ready';
     const starting = c.where ? lent?.running === c.model && lent?.status === 'starting' : report.running === c.model && report.status === 'starting';
     const status = running ? 'en marche' : starting ? 'démarre…' : 'arrêté, /parler le démarre (une à deux minutes la première fois)';
-    body = `<p class="hint">Sur Telegram, <code>/parler</code> pour des réponses vocales, <code>/ecrire</code> pour revenir au texte. ${esc(c.name)}${c.where ? ` sur <strong>${esc(c.where)}</strong>` : ''}, ${voice} : ${status}. À changer dans la vue Modèles, section Voix.</p>${!c.where && report.status === 'error' && report.error ? `<p class="hint bad">${esc(report.error)}</p>` : ''}${running && !c.where ? '<button class="btn small ghost" type="button" data-action="voice-stop">Arrêter la voix</button>' : ''}`;
+    body = `<p class="hint">Sur Telegram, <code>/parler</code> pour des réponses vocales, <code>/ecrire</code> pour revenir au texte. ${esc(c.name)}${c.where ? ` sur <strong>${esc(c.where)}</strong>` : ''}, ${voice} : ${status}. À changer dans la vue Modèles, onglet Voix.</p>${!c.where && report.status === 'error' && report.error ? `<p class="hint bad">${esc(report.error)}</p>` : ''}${running && !c.where ? '<button class="btn small ghost" type="button" data-action="voice-stop">Arrêter la voix</button>' : ''}`;
   }
   return `<h4>Voix</h4>${agent.telegram ? '' : '<p class="hint">La voix passe par Telegram : renseignez le bot ci-dessous.</p>'}${body}`;
 }
@@ -1944,7 +2013,7 @@ app.addEventListener('submit', async (event) => {
     try {
       const r = await post('/api/voice/add', { url });
       input.value = '';
-      toast(voiceCatalog?.canInstall ? `${r.name} ajouté, installation en cours` : `${r.name} ajouté : installez-le sur une machine avec une carte Nvidia`);
+      toast(voiceCatalog?.canInstall ? `${r.name} ajouté, installation en cours` : `${r.name} ajouté : installez-le sur une machine avec une carte Nvidia ou une Radeon RDNA4`);
       voiceAdding = null;
     } catch (error) { voiceAdding = { url, error: error.message }; }
     voiceCatalogKey = null;
@@ -2067,6 +2136,17 @@ app.addEventListener('click', async (event) => {
       } catch (error) { comboPlanShown = { error: error.message }; }
       renderCombo();
     }
+    if (action === 'combo-preset') {
+      const preset = comboPresetsList.find((p) => p.id === id);
+      if (!preset) return;
+      comboBusy = true;
+      renderCombo();
+      try {
+        toast('Le combo démarre : une à trois minutes (la voix est la plus longue)');
+        await post('/api/combo/start', { models: preset.models.map((m) => m.id), ...(preset.minContext ? { minContext: preset.minContext } : {}), idleMinutes: 10 });
+        loadComboChoices();
+      } catch (error) { toast(error.message); } finally { comboBusy = false; renderCombo(); }
+    }
     if (action === 'combo-stop') { await post('/api/combo/stop', id ? { machine: id } : {}); toast('Combo arrêté'); }
     if (action === 'voice-start') { toast('Le modèle de voix démarre : une à deux minutes'); voiceCatalog = await post(`/api/voice/models/${id}/start`); renderVoiceModels(); toast('Voix en marche'); }
     if (action === 'voice-sample-delete') {
@@ -2098,6 +2178,7 @@ app.addEventListener('click', async (event) => {
     if (action === 'retry') { await post(`/api/models/${id}/retry`); toast('Nouvelle tentative'); }
     if (action === 'ask-pi') { const r = await post(`/api/models/${id}/ask-pi`); toast(`pi s’ouvre avec ${nameOf(r.helper)} pour dépanner`); }
     if (action === 'iq') { await post(`/api/models/${id}/iq`); toast('Test d’intelligence lancé'); }
+    if (action === 'models-tab') return showModelTab(id);
     if (action === 'model-sort' || action === 'model-sort-dir') {
       if (action === 'model-sort-dir') modelSort.dir = modelSort.dir === 'desc' ? 'asc' : 'desc';
       // Nouveau critère : du plus grand au plus petit (le plus récent, le plus gros…) d'abord.

@@ -145,7 +145,16 @@ voix, une image ou un banc. Un modèle qui tient à côté sans rien déplacer s
 Comme un modèle seul, le combo rend la carte après 10 minutes sans requête, mais toujours en
 entier : ses deux modèles partent ensemble (`idleMinutes`, `0` pour le garder).
 
-- Dans la fenêtre : vue Modèles, section **Combo** (Prévoir, Lancer, Arrêter).
+- **Appelé par son nom, comme un modèle** : `texte+voix` (par exemple
+  `inkling-2-mini-radiance+qwen3-tts-1.7b-base`) figure dans `/v1/models` et dans les modèles de pi.
+  Une requête qui le nomme lance le combo s'il ne tient pas déjà la carte (une à deux minutes),
+  puis elle est servie par son modèle de texte ; `/v1/audio/start`, `/v1/audio/speech` et le flux
+  `/v1/audio/speech/stream?model=texte+voix` vont à sa voix. Un autre combo en place : 409. Rien
+  ne reste chargé, il repart après 10 minutes sans requête. Sont listés les combos mesurés pour
+  cette carte (`src/combo-presets.mjs`) et ceux que la machine a déjà lancés avec succès, avec ce
+  qu'ils y ont pris (`GET /v1/combos` les donne dans `presets`).
+- Dans la fenêtre : vue Modèles, section **Combo** (les combos prêts, avec Lancer ; ou deux
+  modèles au choix : Prévoir, Lancer, Arrêter).
 - Par l'API, avec la clé : `POST /v1/combos/plan` calcule sans rien charger. `POST /v1/combos/start`
   charge, avec `{"models": ["swift15-q27-iq3s-mtp", "qwen3-tts-1.7b-base"]}`, et en option
   `"minContext": 65536` (refusé en dessous) et `"idleMinutes"`. `POST /v1/combos/stop` arrête
@@ -159,6 +168,12 @@ entier : ses deux modèles partent ensemble (`idleMinutes`, `0` pour le garder).
   de Qwen3-TTS 1.7B en fp8 tient environ 64k de contexte, à ~100 tok/s ; la voix parle à 7 fois le
   temps réel, et à 1,6 fois pendant que le texte lit un prompt de 48k. Le Swift 27B IQ3_S du
   catalogue pèse 2 Go de moins : il devrait dépasser 100k en q8_0 (à mesurer).
+- Sur une R9700 (32 Go) : `{"models": ["inkling-2-mini-radiance", "qwen3-tts-1.7b-base"]}`. Inkling
+  sous Radiance natif ne sert alors qu'une conversation (au lieu de quatre) : 17,3 Gio à 148k, la
+  voix ~7,6 Go en charge, ~3,6 Go de marge. Prêt en ~2 min (3 min 30 la première fois, caches
+  froids). Mesuré le 2026-12-08 : Inkling 228 tok/s seul, ~170 pendant que la voix parle ; la voix
+  en flux, premiers octets en ~190 ms, 1,9 à 2,4 fois le temps réel (1,2 à 1,5 pendant qu'Inkling
+  écrit 3 000 tokens) ; la toute première phrase après le démarrage ~0,9 s.
 
 ### Plusieurs machines
 
@@ -396,7 +411,7 @@ d'un LoRA de visage, refaire avec la même graine. Aucune interface à
 part : Harn fait tourner [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)
 en coulisses, comme llama.cpp pour le texte, et l'installe avec le premier modèle d'images.
 
-Vue Modèles, section Images :
+Vue Modèles, onglet Images :
 
 | Modèle | À télécharger | Sur une RTX 3090 (1024 × 1024) |
 |---|---|---|
@@ -461,7 +476,7 @@ fenêtre.
 Un agent dont la case **Voix** est cochée peut répondre en messages vocaux sur Telegram. Sans la
 case, rien ne change pour lui : ni commande, ni consigne en plus dans son contexte.
 
-- **Les modèles** (vue Modèles, section Voix) : tous servis par vLLM-Omni, un seul moteur
+- **Les modèles** (vue Modèles, onglet Voix) : tous servis par vLLM-Omni, un seul moteur
   installé une fois (`runtime/vllm-omni`), les poids sous `models/voice/<id>`. Proposés d'office :
   **Qwen3-TTS 1.7B Base** et **0.6B Base** (Apache-2.0, 4,5 et 2,5 Go), qui imitent la voix d'un
   extrait, et **Voxtral TTS 4B** (Mistral, voix `fr_female`/`fr_male`, CC BY-NC). Un autre dépôt
@@ -493,6 +508,12 @@ case, rien ne change pour lui : ni commande, ni consigne en plus dans son contex
   la machine reliée qui a le modèle : le texte entre au fil de l'eau (`session.config` avec
   `ref_audio`/`ref_text`, `input.text`, `input.done`) et l'audio sort au fil de la génération.
   Fermer la connexion arrête la génération ; un flux ouvert garde le modèle en marche.
+- **Sur une Radeon RDNA4** (R9700), où le vLLM-Omni de pip (Cuda) ne tourne pas : Harn construit
+  l'image `harn-radiance-omni` (l'image de Radiance, vLLM 0.30 sur ROCm, plus vLLM-Omni 0.30 :
+  `src/assets/radiance-omni/Containerfile`, ~10 min une fois) et lance la voix dans ce conteneur
+  par Podman. Seul Qwen3-TTS y est validé (pas Voxtral, pas la forme fp8), deux requêtes à la fois,
+  avec des premiers morceaux de son plus petits (`codec_chunk_ramp`). Les caches de compilation
+  restent dans `runtime/vllm-omni-rocm/cache`.
 - Sur une RTX 3090 : Voxtral, 30 s de parole en ~5 s ; Qwen3-TTS 1.7B Base en flux, premier son
   en 0,1 s (depuis une autre machine du réseau), 6 fois plus vite que le temps réel. Démarrage
   ~1 min, une phrase d'essai comprise. Journal : `data/logs/voice.log`.

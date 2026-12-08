@@ -21,12 +21,16 @@ const MiB = 2 ** 20;
 const COMPUTE_MIB = 1024;
 const WAIT_MS = 15 * 60_000;
 
-export const exclusive = (model, tuning = {}) => ownLauncher(model) || layersOf(tuning) === 'auto' || tuning.backend === 'cpu';
+// Radiance natif ne prend que ce que demandent ses conversations (max-num-seqs × max-model-len) : réduit
+// à une seule (seqs: 1, le combo), il laisse sa place à un autre (la voix, combo.mjs).
+export const sharesCard = (model, tuning = {}) => model.engine === 'radiance-native' && tuning.seqs === 1;
+export const exclusive = (model, tuning = {}) => (ownLauncher(model) && !sharesCard(model, tuning)) || layersOf(tuning) === 'auto' || tuning.backend === 'cpu';
 const tuningOf = (modelId) => getState().profiles?.[modelId]?.tuning ?? {};
 
 // Ce que le modèle prendra sur la carte avec ce réglage, en Mio. Chaque session (slots) a son
 // propre cache de tout le contexte : une session de plus coûte un cache de plus.
-const kvMiB = (model, tuning) => ((tuning.context ?? 32768) * (model.kvBytesPerToken?.[tuning.kv ?? 'q8_0'] ?? model.kvBytesPerToken?.q8_0 ?? 35_000)) / MiB;
+// Un moteur au cache d'un seul type (Radiance natif : int8) le dit par son seul champ de kvBytesPerToken.
+const kvMiB = (model, tuning) => ((tuning.context ?? 32768) * (model.kvBytesPerToken?.[tuning.kv ?? 'q8_0'] ?? model.kvBytesPerToken?.q8_0 ?? model.kvBytesPerToken?.i8 ?? 35_000)) / MiB;
 export function needMiB(model, tuning = {}) {
   const slots = tuning.slots ?? 1;
   const measured = getState().profiles?.[model.id]?.vram;

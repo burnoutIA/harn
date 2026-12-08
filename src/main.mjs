@@ -7,6 +7,7 @@ import { globalRating, paramsOf } from './rating.mjs';
 import { IQ_VERSION } from './iq-test.mjs';
 import { reapOrphans, stopEngine } from './engine.mjs';
 import { comboChoices, comboRequest, resetComboState, stopCombo, watchCombo } from './combo.mjs';
+import { comboPresets, resolveCombo } from './combo-presets.mjs';
 import { comboMember, comboVoice } from './combo-state.mjs';
 import { handleV1, handleV1Upgrade, setActivator, setCombos, setImages, setVoice } from './gateway.mjs';
 import { addViewer, getLive, live, loadRecent } from './metrics.mjs';
@@ -30,7 +31,7 @@ import { watchIdle } from './idle.mjs';
 import { addImageModel, checkImageHub, dismissImageSuggestion, imageIdOf, inspectImageRepo, loadImageModels, watchImageHub } from './image-hub.mjs';
 import { deleteImageModel, generateImage, imageModelById, imagesReport, installImageModel, loraTargets } from './images.mjs';
 import { listLoras, loraDirOf } from './loras.mjs';
-import { addVoiceModel, addVoiceSample, deleteVoiceModel, deleteVoiceSample, inspectVoiceModel, installVoiceModel, openStream, resetVoiceState, selectVoice, speak, startVoice, stopVoice, voiceOffer, voiceReport } from './voice.mjs';
+import { addVoiceModel, addVoiceSample, deleteVoiceModel, deleteVoiceSample, inspectVoiceModel, installVoiceModel, openStream, reapVoiceContainer, resetVoiceState, selectVoice, speak, startVoice, stopVoice, voiceOffer, voiceReport } from './voice.mjs';
 import { agentForImages, agentForVoice, claimCard, remoteModels, createAgent, deleteAgent, deleteAgentLora, launchAgent, listAgents, openOverview, startAgents, stopAgent, updateAgent } from './agents.mjs';
 import { approvalOf, decideApproval, requestApproval } from './approvals.mjs';
 import { proposeCleanup } from './cleanup.mjs';
@@ -347,7 +348,7 @@ async function api(req, res, url) {
       }
       if (parts[2] === 'models' && parts[3]) {
         if (parts[4] === 'install') {
-          if (!voiceReport().canInstall) return json(res, 409, { error: 'vLLM-Omni ne tourne ici que sur une carte Nvidia : installez ce modèle sur une autre machine Harn reliée à celle-ci, elle le prêtera' });
+          if (!voiceReport().canInstall) return json(res, 409, { error: 'vLLM-Omni ne tourne ici que sur une carte Nvidia ou une Radeon RDNA4 avec Podman : installez ce modèle sur une autre machine Harn reliée à celle-ci, elle le prêtera' });
           background(installVoiceModel(parts[3])); return json(res, 202, { ok: true });
         }
         if (parts[4] === 'delete') { await deleteVoiceModel(parts[3]); return json(res, 200, voiceReport()); }
@@ -660,7 +661,7 @@ async function main() {
   await internalKey();
   setActivator(activate, busyWith, gpuFree);
   setVoice({ speak, start: startVoice, offer: voiceOffer, stream: openStream });
-  setCombos(comboRequest);
+  setCombos(comboRequest, { list: comboPresets, resolve: resolveCombo });
   // Les images des clients OpenAI (/v1/images/generations) : faites dans un dossier à part, renvoyées
   // en base64, puis effacées (le client les garde, Harn ne les accumule pas).
   setImages({
@@ -689,6 +690,7 @@ async function main() {
     console.log(`Harn · interface ${ORIGIN} · API OpenAI ${ORIGIN}/v1`);
     openWindow();
     await reapOrphans();
+    await reapVoiceContainer();
     resetVoiceState();
     resetComboState();
     watchForUpdates();
@@ -735,6 +737,8 @@ async function shutdown() {
   await stopLan().catch(() => {});
   await flushKeys().catch(() => {});
   await stopEngine().catch(() => {});
+  // La voix est détachée : sans cela, son conteneur (Radeon) survivrait à Harn.
+  await stopVoice().catch(() => {});
   await save().catch(() => {});
   process.exit(0);
 }

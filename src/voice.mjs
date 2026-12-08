@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createWriteStream, existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -10,9 +10,9 @@ import { sampleGpu } from './hardware.mjs';
 import { getLive } from './metrics.mjs';
 import { DIRS, PORTS } from './paths.mjs';
 import { peersWithVoice, peerWithVoice } from './peers.mjs';
-import { downloadVoiceWeights, installVoiceEngine } from './runtimes.mjs';
+import { downloadVoiceWeights, installVoiceContainer, installVoiceEngine, VOICE_CONTAINER_ASSETS } from './runtimes.mjs';
 import { bus, getState, update } from './state.mjs';
-import { describeVoiceModel, inspectVoiceRepo, VOICE_MODELS } from './voice-models.mjs';
+import { describeVoiceModel as describeAnywhere, inspectVoiceRepo, VOICE_MODELS } from './voice-models.mjs';
 
 // La voix des agents : un modèle de voix (voice-models.mjs) servi par vLLM-Omni, à côté du modèle
 // de texte. Un seul à la fois sur la carte, lancé par /parler sur Telegram (ou un client de
@@ -38,7 +38,8 @@ const failure = (status, message) => Object.assign(new Error(message), { status 
 const voiceState = () => getState().voice ?? {};
 const patch = (fields) => update((s) => { s.voice = { ...(s.voice ?? {}), ...fields }; });
 const patchModel = (id, fields) => update((s) => { s.voice ??= {}; (s.voice.models ??= {})[id] = { ...(s.voice.models[id] ?? {}), ...fields }; });
-const engine = () => getState().runtimes?.['vllm-omni'] ?? null;
+// Le moteur de la voix ici : le venv de vLLM-Omni (Nvidia), ou l'image radiance-omni (Radeon).
+const engine = () => getState().runtimes?.[containerHere() ? 'vllm-omni-rocm' : 'vllm-omni'] ?? null;
 const modelsDir = path.join(DIRS.models, 'voice');
 const samplesDir = path.join(DIRS.data, 'voices');
 
@@ -53,10 +54,19 @@ export const voiceInstalled = () => installedModels().length > 0;
 // Ce que le ménage de models/ (cleanup.mjs) ne touche pas : le dossier de chaque modèle connu de
 // l'état (installé, en cours ou en échec qu'on relancera).
 export const voicePathsInUse = () => Object.entries(voiceState().models ?? {}).flatMap(([id, entry]) => [path.join(modelsDir, id), entry.path].filter(Boolean));
-// vLLM et vLLM-Omni installés par pip visent CUDA : la voix ne tourne que sur une carte Nvidia.
-// Une machine sans elle (la R9700) prend celle d'un pair qui l'a (peers.mjs) : il la fait tourner
-// sur sa carte et renvoie l'audio, rien ne bouge ici.
+// vLLM et vLLM-Omni installés par pip visent CUDA : sur une carte Nvidia, la voix tourne dans un venv.
+// Sur une Radeon, dans l'image radiance-omni (vLLM 0.30 sur ROCm, Podman) : validée sur une R9700
+// (RDNA4), la seule que Radiance vise. Une machine sans l'une ni l'autre prend la voix d'un pair qui
+// l'a (peers.mjs) : il la fait tourner sur sa carte et renvoie l'audio, rien ne bouge ici.
 const nvidiaHere = () => getState().hardware?.primary?.vendor === 'nvidia';
+export const containerHere = () => {
+  const hardware = getState().hardware;
+  return hardware?.primary?.vendor === 'amd' && Boolean(hardware.podman) && /R9700|RX 90[67]0|AI PRO R9/i.test(hardware.primary.name ?? '');
+};
+export const voiceHere = () => nvidiaHere() || containerHere();
+// Ce que la famille dit d'un modèle sur la carte d'ici (une Radeon : l'image radiance-omni).
+const describeVoiceModel = (model) => describeAnywhere(model, { rocm: containerHere() });
+const NO_VOICE_HERE = 'vLLM-Omni ne tourne ici que sur une carte Nvidia, ou une Radeon RDNA4 avec Podman';
 
 // ── Les voix clonées : un extrait et sa transcription ──
 const samples = () => voiceState().samples ?? [];
@@ -126,7 +136,7 @@ const installs = new Map();
 export function installVoiceModel(id) {
   const model = voiceModelById(id);
   if (!model) return Promise.reject(failure(404, 'Modèle de voix inconnu'));
-  if (!nvidiaHere()) return Promise.reject(failure(409, 'vLLM-Omni ne tourne ici que sur une carte Nvidia : installez ce modèle sur une autre machine Harn reliée à celle-ci, elle le prêtera'));
+  if (!voiceHere()) return Promise.reject(failure(409, `${NO_VOICE_HERE} : installez ce modèle sur une autre machine Harn reliée à celle-ci, elle le prêtera`));
   if (!installs.has(id)) {
     installs.set(id, (async () => {
       patchModel(id, { installing: true, detail: 'Moteur vLLM-Omni', error: null });
@@ -136,11 +146,12 @@ export function installVoiceModel(id) {
         if (text && text !== last) { last = text; patchModel(id, { detail: text }); }
       };
       try {
-        engineInstall ??= installVoiceEngine(onLog).finally(() => { engineInstall = null; });
+        // Sur une Radeon, l'image se construit une fois (~10 min, torchaudio compilé).
+        engineInstall ??= (containerHere() ? installVoiceContainer(onLog) : installVoiceEngine(onLog)).finally(() => { engineInstall = null; });
         const runtime = await engineInstall;
         patchModel(id, { detail: 'Poids du modèle' });
         const dest = path.join(modelsDir, id);
-        await downloadVoiceWeights({ repo: model.repo, revision: model.revision, dest, venv: runtime.venv }, onLog);
+        await downloadVoiceWeights({ repo: model.repo, revision: model.revision, dest, venv: runtime.venv, image: runtime.image ?? null }, onLog);
         patchModel(id, { installing: false, detail: null, error: null, path: dest, revision: model.revision ?? null, installedAt: new Date().toISOString() });
         // Le premier modèle installé devient la voix des agents.
         if (!voiceState().selected?.model) selectDefault(id);
@@ -189,7 +200,7 @@ export function selectVoice({ model, voice, language }) {
 
 // Les modèles qu'on peut faire parler : ceux d'ici, puis ceux des machines reliées.
 function availableModels() {
-  const here = nvidiaHere() ? installedModels().map((model) => {
+  const here = voiceHere() ? installedModels().map((model) => {
     const { kind, presets } = describeVoiceModel(model);
     return { id: model.id, name: model.name, kind, voices: presets, where: null };
   }) : [];
@@ -237,16 +248,17 @@ function touch() {
 }
 // Pour le combo : la voix qui tourne ici, sous quelle forme, sa dernière parole, ses flux ouverts.
 export const voiceActivity = () => ({ running, compact: runningCompact, status: voiceState().status ?? 'stopped', lastUse, streams });
-// La forme réduite de la voix (fp8…) quand elle est dans le combo et que sa famille en a une.
-const compactFor = (id) => (comboVoice() === id ? describeVoiceModel(voiceModelById(id)).compact : null);
+// La forme réduite de la voix (fp8…) quand elle est dans le combo et que sa famille en a une. Mesurée
+// sous Cuda seulement : le fp8 de vLLM sur RDNA4 n'a pas été essayé.
+const compactFor = (id) => (comboVoice() === id && !containerHere() ? describeVoiceModel(voiceModelById(id)).compact : null);
 
 const healthy = () => fetch(`http://127.0.0.1:${PORTS.voice}/health`).then((r) => r.ok, () => false);
 
 // La route d'un modèle : ici, ou la machine reliée qui l'a.
 function routeOf(modelId, here) {
-  if (here || (nvidiaHere() && installedHere(modelId))) return null;
+  if (here || (voiceHere() && installedHere(modelId))) return null;
   const route = peerWithVoice(modelId);
-  if (!route) throw failure(409, installedHere(modelId) ? 'Ce modèle de voix ne tourne ici que sur une carte Nvidia' : 'Ce modèle de voix n’est installé ni ici ni sur une machine reliée joignable');
+  if (!route) throw failure(409, installedHere(modelId) ? NO_VOICE_HERE : 'Ce modèle de voix n’est installé ni ici ni sur une machine reliée joignable');
   return route;
 }
 
@@ -271,7 +283,7 @@ async function remoteError(route, res) {
 let textToRestore = null;
 export async function startVoice({ here = false, model = null } = {}) {
   const id = pickModel(model, here);
-  if (!id) throw failure(409, nvidiaHere() ? 'Aucun modèle de voix installé : la vue Modèles en propose' : 'Pas de voix ici (vLLM-Omni demande une carte Nvidia) ni sur une machine reliée joignable');
+  if (!id) throw failure(409, voiceHere() ? 'Aucun modèle de voix installé : la vue Modèles en propose' : 'Pas de voix ici (vLLM-Omni demande une carte Nvidia ou une Radeon RDNA4) ni sur une machine reliée joignable');
   const route = routeOf(id, here);
   if (route) {
     const res = await remoteCall(route, '/audio/start', { model: id });
@@ -294,7 +306,9 @@ export async function startVoice({ here = false, model = null } = {}) {
   return starting;
 }
 
-// Le dossier deploy/ de vLLM-Omni dans le venv : les profils d'origine, que Harn dérive.
+// Le dossier deploy/ de vLLM-Omni dans le venv : les profils d'origine, que Harn dérive. Dans
+// l'image radiance-omni, son chemin dans le conteneur.
+const CONTAINER_DEPLOY_DIR = '/opt/vllm/lib/python3.12/site-packages/vllm_omni/deploy';
 async function deployDirOf(venv) {
   const lib = path.join(venv, 'lib');
   const python = (await readdir(lib).catch(() => [])).find((name) => /^python3\.\d+$/.test(name));
@@ -332,22 +346,32 @@ async function launch(id) {
     await mkdir(DIRS.logs, { recursive: true });
     // Les parts de carte des étages se calculent sur sa taille.
     const totalMiB = gpu?.totalMiB ?? getState().hardware?.primary?.vramMiB ?? 24576;
-    const share = (compact?.stageMiB ?? family.stageMiB(model)).map((mib) => Math.min(0.9, mib / totalMiB).toFixed(3));
+    const rocm = containerHere();
+    const share = (compact?.stageMiB ?? family.stageMiB(model, { rocm })).map((mib) => Math.min(0.9, mib / totalMiB).toFixed(3));
     const config = path.join(runtime.dir, `deploy-${id}.yaml`);
-    await writeFile(config, family.deploy({ share, deployDir: await deployDirOf(runtime.venv), ...(compact?.stage0 ? { stage0: compact.stage0 } : {}) }));
+    await writeFile(config, family.deploy({ share, rocm, deployDir: rocm ? CONTAINER_DEPLOY_DIR : await deployDirOf(runtime.venv), ...(compact?.stage0 ? { stage0: compact.stage0 } : {}) }));
     const log = createWriteStream(path.join(DIRS.logs, 'voice.log'), { flags: 'w' });
-    const bin = path.join(runtime.venv, 'bin');
-    const args = ['serve', entryOf(id).path, '--omni', '--deploy-config', config, '--served-model-name', id, '--host', '127.0.0.1', '--port', String(PORTS.voice)];
-    log.write(`# ${new Date().toISOString()}\n# vllm ${args.join(' ')}\n\n`);
+    let proc;
+    if (rocm) {
+      // Le conteneur (src/assets/radiance-omni/serve.sh) : le modèle et la configuration montés en
+      // lecture seule, les caches de compilation gardés d'un démarrage à l'autre.
+      const env = { IMAGE: runtime.image, PORT: String(PORTS.voice), MODEL_DIR: entryOf(id).path, CONFIG: config, SERVED: id, CACHE_DIR: path.join(runtime.dir, 'cache') };
+      log.write(`# ${new Date().toISOString()}\n# radiance-omni ${JSON.stringify(env)}\n\n`);
+      proc = spawn('bash', [path.join(VOICE_CONTAINER_ASSETS, 'serve.sh')], { cwd: runtime.dir, env: { ...process.env, ...env }, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    } else {
+      const bin = path.join(runtime.venv, 'bin');
+      const args = ['serve', entryOf(id).path, '--omni', '--deploy-config', config, '--served-model-name', id, '--host', '127.0.0.1', '--port', String(PORTS.voice)];
+      log.write(`# ${new Date().toISOString()}\n# vllm ${args.join(' ')}\n\n`);
+      // Le nvcc de la machine peut être plus ancien que celui que vise FlashInfer : son
+      // échantillonneur compilé à la volée est remplacé par celui de PyTorch (même résultat ici).
+      proc = spawn(path.join(bin, 'vllm'), args, {
+        cwd: runtime.dir,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, VLLM_USE_FLASHINFER_SAMPLER: '0', HF_HUB_OFFLINE: '1' },
+        detached: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    }
     spareRuntime(runtime.dir, true);
-    // Le nvcc de la machine peut être plus ancien que celui que vise FlashInfer : son
-    // échantillonneur compilé à la volée est remplacé par celui de PyTorch (même résultat ici).
-    const proc = spawn(path.join(bin, 'vllm'), args, {
-      cwd: runtime.dir,
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, VLLM_USE_FLASHINFER_SAMPLER: '0', HF_HUB_OFFLINE: '1' },
-      detached: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
     child = proc;
     proc.stdout.pipe(log, { end: false });
     proc.stderr.pipe(log, { end: false });
@@ -426,7 +450,7 @@ export async function stopVoice() {
 // (son propre Harn démarre le moteur). release : le client est parti.
 export async function openStream({ model = null, here = false } = {}) {
   const id = pickModel(model, here);
-  if (!id) throw failure(409, nvidiaHere() ? 'Aucun modèle de voix installé : la vue Modèles en propose' : 'Pas de voix ici (vLLM-Omni demande une carte Nvidia) ni sur une machine reliée joignable');
+  if (!id) throw failure(409, voiceHere() ? 'Aucun modèle de voix installé : la vue Modèles en propose' : 'Pas de voix ici (vLLM-Omni demande une carte Nvidia ou une Radeon RDNA4) ni sur une machine reliée joignable');
   const route = routeOf(id, here);
   if (route) {
     const url = new URL(route.peer.url);
@@ -459,7 +483,7 @@ export async function speak(text, options = {}, { here = false } = {}) {
   const opts = typeof options === 'string' ? { voice: options } : options ?? {};
   const choice = effectiveChoice();
   const modelId = pickModel(opts.model, here);
-  if (!modelId) throw failure(409, nvidiaHere() ? 'Aucun modèle de voix installé : la vue Modèles en propose' : 'Pas de voix ici (vLLM-Omni demande une carte Nvidia) ni sur une machine reliée joignable');
+  if (!modelId) throw failure(409, voiceHere() ? 'Aucun modèle de voix installé : la vue Modèles en propose' : 'Pas de voix ici (vLLM-Omni demande une carte Nvidia ou une Radeon RDNA4) ni sur une machine reliée joignable');
   const language = opts.language ?? (modelId === choice?.model.id ? choice.language : DEFAULT_LANGUAGE);
   const voice = opts.voice ?? (modelId === choice?.model.id ? choice.voice : null);
   const route = routeOf(modelId, here);
@@ -500,13 +524,13 @@ export async function speak(text, options = {}, { here = false } = {}) {
 }
 
 // ── Ce que voient l'interface et les autres machines ──
-// remote : les modèles que prêtent les machines reliées. canInstall : une carte Nvidia.
+// remote : les modèles que prêtent les machines reliées. canInstall : une carte Nvidia ou une Radeon RDNA4.
 export function voiceReport() {
   const vram = getState().hardware?.primary?.vramMiB ?? 0;
   const v = voiceState();
   const choice = effectiveChoice();
   return {
-    canInstall: nvidiaHere(),
+    canInstall: voiceHere(),
     installed: voiceInstalled(),
     status: v.status ?? 'stopped',
     running: v.running ?? null,
@@ -530,7 +554,7 @@ export function voiceReport() {
 
 // Pour un autre Harn (/v1/audio/voices) : les modèles d'ici seulement, jamais ceux d'un pair.
 export function voiceOffer() {
-  const models = nvidiaHere() ? installedModels().map((model) => {
+  const models = voiceHere() ? installedModels().map((model) => {
     const { kind, presets } = describeVoiceModel(model);
     return { id: model.id, name: model.name, kind, voices: presets };
   }) : [];
@@ -540,6 +564,12 @@ export function voiceOffer() {
 
 // Au démarrage de Harn : la voix d'avant a été reprise avec les autres orphelins, et un modèle
 // dont le dossier a été effacé à la main sort de l'état.
+// Au démarrage de Harn : le conteneur de la voix d'un Harn arrêté brutalement tient encore la carte.
+export async function reapVoiceContainer() {
+  if (!containerHere()) return;
+  await new Promise((resolve) => { execFile('podman', ['rm', '-f', 'harn-voice'], () => resolve()); });
+}
+
 export function resetVoiceState() {
   update((s) => {
     if (!s.voice) return;

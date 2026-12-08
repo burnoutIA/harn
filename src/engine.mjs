@@ -352,7 +352,8 @@ export function closeRelay(server) {
 
 // Lance le moteur d'un modèle. Seul un moteur du même modèle est remplacé : les autres restent
 // (placement.mjs a fait la place avant). alone : la carte pour lui seul (banc, premier démarrage).
-export async function startEngine({ modelId, command, args, cwd, health, endpoint, env = {}, label, socket = null, slots = 1, context = null }, { alone = false } = {}) {
+// seqs : les conversations d'un moteur qui les règle lui-même (Radiance natif), pour le combo.
+export async function startEngine({ modelId, command, args, cwd, health, endpoint, env = {}, label, socket = null, slots = 1, context = null, seqs = null }, { alone = false } = {}) {
   if (alone) await stopEngine();
   else await stopEngine(modelId);
   const slot = slotOf(modelId);
@@ -368,7 +369,7 @@ export async function startEngine({ modelId, command, args, cwd, health, endpoin
   const log = createWriteStream(logFile, { flags: 'w' });
   log.write(`# ${new Date().toISOString()}\n# ${command} ${args.join(' ')}\n\n`);
 
-  setEngine(modelId, { modelId, label, status: 'loading', since: Date.now(), endpoint, command, args, cwd, error: null, log: logFile, slots, context }, { focus: true });
+  setEngine(modelId, { modelId, label, status: 'loading', since: Date.now(), endpoint, command, args, cwd, error: null, log: logFile, slots, context, seqs }, { focus: true });
   let exited = false;
   const process_ = spawn(command, args, { cwd, env: { ...process.env, ...env }, windowsHide: true, detached: process.platform !== 'win32' });
   slot.child = process_;

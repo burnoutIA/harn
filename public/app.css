@@ -519,6 +519,20 @@ body.onboarding .topline { max-width: none; }
 .add-form input { flex: 1; min-width: 0; min-height: 40px; padding: 0 12px; border-radius: var(--r-btn); border: 1px solid var(--line-2); background: var(--surface-2); color: var(--text); font: calc(13px * var(--fs)) var(--mono); }
 .add-form input:focus { outline: 2px solid var(--signal-2); border-color: var(--signal); }
 @media (max-width: 900px) { .add-model { grid-template-columns: 1fr; } .add-form { flex-wrap: wrap; } }
+/* Les onglets de la vue Modèles : texte, images, voix, combos. */
+.model-tabs { display: flex; flex-wrap: wrap; gap: 3px; padding: 3px; width: fit-content; max-width: 100%; border-radius: calc(var(--r-btn) + 2px); background: var(--surface-2); }
+.model-tabs button { display: inline-flex; align-items: center; gap: 7px; height: 36px; padding: 0 16px; border: 0; border-radius: var(--r-btn); background: transparent; color: var(--muted); font-size: calc(14px * var(--fs)); font-weight: 500; cursor: pointer; }
+.model-tabs button:hover { color: var(--text); }
+.model-tabs button.on { background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+.model-tabs button:focus-visible { outline: 2px solid var(--signal-2); outline-offset: 2px; }
+.model-tabs .count { font: calc(11.5px * var(--fs)) var(--mono); color: var(--faint); }
+.model-tabs .count:empty { display: none; }
+.tab-panel { display: grid; gap: 20px; }
+.tab-panel[hidden] { display: none; }
+.tab-panel > .group-title { margin: 6px 0 -8px; }
+.image-add.card { padding: 20px; }
+.hub-list .models { margin-top: 4px; }
+#voice-models:empty, #combo-current:empty { display: none; }
 /* Section repliable, fermée à l'ouverture de la vue. */
 .image-models > summary { display: flex; align-items: center; gap: 10px; cursor: pointer; list-style: none; user-select: none; }
 .image-models > summary::-webkit-details-marker { display: none; }

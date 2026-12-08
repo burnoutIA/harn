@@ -46,7 +46,7 @@ const telegramLockOf = (id) => path.join(piDirOf(id), 'telegram.lock');
 const memoryFileOf = (id) => path.join(dirOf(id), 'MEMORY.md');
 const memoryConfigOf = (id) => path.join(piDirOf(id), 'memory.json');
 const sessionOf = (id) => `harn-${id}`;
-// Le modèle d'images de l'agent : un modèle connu de Harn (vue Modèles, section Images), ou null
+// Le modèle d'images de l'agent : un modèle connu de Harn (vue Modèles, onglet Images), ou null
 // pour le premier installé.
 function checkImageModel(id) {
   if (id === null || id === undefined || id === '') return null;

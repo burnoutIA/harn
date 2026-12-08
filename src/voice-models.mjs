@@ -10,6 +10,9 @@
 //   - clone : le modèle n'a aucune voix, il imite un extrait audio donné à chaque requête
 //     (Qwen3-TTS Base). Les extraits sont les « voix clonées » de Harn (voice.mjs, data/voices).
 
+// Qwen3-TTS sous ROCm (R9700, image radiance-omni) : ce que la carte perd au démarrage de la voix.
+const ROCM_NEED_MIB = { '1b7': 8000, '0b6': 6800 };
+
 // Le texte en jetons plus 12,5 trames d'audio par seconde : 2048 couvrent ~2 min de parole.
 const VOXTRAL_LEN = 2048;
 
@@ -87,12 +90,15 @@ ${voxtralCommon}
     id: 'qwen3-tts',
     name: 'Qwen3-TTS',
     match: /qwen3-tts/,
+    rocm: true,
     // Le talker (étage 0) porte le modèle de langue, le code2wav (étage 1) le décodeur de son,
     // sans cache. Mesuré sur une 3090 pour le 1.7B (2026-11-22) : 5,5 Go et 1,3 Go, contexte CUDA
     // compris. Le 0.6B : estimé d'après lui. La deploy-config d'origine en demande 30 % chacun
     // d'une H100.
-    stageMiB: ({ size }) => (size === '0b6' ? [3500, 1500] : [5000, 1500]),
-    needMiB: ({ size }) => (size === '0b6' ? 5500 : 7200),
+    // Sur une Radeon (image radiance-omni, rocm) : les parts que Sophia a validées sur une R9700
+    // (0,16 et 0,08 de 32 Gio, 2026-12-08), le code2wav sans graphe (eager sous ROCm) prenant plus.
+    stageMiB: ({ size }, { rocm = false } = {}) => (rocm ? (size === '0b6' ? [3800, 2600] : [5200, 2600]) : size === '0b6' ? [3500, 1500] : [5000, 1500]),
+    needMiB: ({ size }, { rocm = false } = {}) => (rocm ? ROCM_NEED_MIB[size] ?? ROCM_NEED_MIB['1b7'] : size === '0b6' ? 5500 : 7200),
     // Dans un combo (combo.mjs), le 1.7B se fait plus petit : talker en fp8 (poids de 4,1 à
     // 2,8 Gio, l'encodeur du son reste en bf16) et 2048 jetons par requête (~2 min 30 de parole).
     // Mesuré sur une 3090 (2026-11-22) : 4,0 + 1,3 Go, même vitesse, pas de différence à l'oreille.
@@ -104,20 +110,33 @@ ${voxtralCommon}
     presetVoices: ({ speakers }) => speakers ?? [],
     // Le profil d'origine (vllm_omni/deploy/qwen3_tts.yaml, avec ses réglages ROCm et NPU), ramené
     // à une requête à la fois et à sa part de la carte.
-    deploy: ({ share, deployDir, stage0 = {} }) => `# Écrit par Harn (src/voice-models.mjs) : Qwen3-TTS à côté du modèle de texte.
+    // Sur une Radeon, la configuration de Sophia (essais/radiance-omni) : deux requêtes (une phrase
+    // coupée finit pendant que la suivante commence) et des premiers morceaux de son plus petits.
+    // Sans cette rampe, le début de la voix attend un morceau de 25 trames (~1 s sur la R9700).
+    deploy: ({ share, deployDir, stage0 = {}, rocm = false }) => {
+      const seqs = rocm ? 2 : 1;
+      return `# Écrit par Harn (src/voice-models.mjs) : Qwen3-TTS à côté du modèle de texte.
 base_config: ${deployDir}/qwen3_tts.yaml
-stages:
+${rocm ? `connectors:
+  connector_of_shared_memory:
+    extra:
+      codec_chunk_ramp: [2, 3, 5, 8, 12, 18, 25]
+      decode_batch_max_size: ${seqs}
+` : ''}stages:
   - stage_id: 0
-    max_num_seqs: 1
+    max_num_seqs: ${seqs}
     gpu_memory_utilization: ${share[0]}
 ${Object.entries(stage0).map(([key, value]) => `    ${key}: ${value}\n`).join('')}  - stage_id: 1
-    max_num_seqs: 1
+    max_num_seqs: ${seqs}
     gpu_memory_utilization: ${share[1]}
-`,
+`;
+    },
     // Une phrase dite au démarrage : la première vraie phrase part ensuite aussi vite que les
-    // autres (2,2 s sinon, contre ~0,1 s). Base : le timbre d'un extrait sans transcription.
+    // autres (2,2 s sinon, contre ~0,1 s). Base : un extrait avec sa transcription (clonage « ICL »,
+    // celui de Sophia et des voix clonées de Harn) ; le timbre seul (x_vector_only_mode) laissait la
+    // première vraie phrase à 2,4 s sur la R9700.
     warmup: ({ kind, presets, silence }) => (kind === 'clone'
-      ? { task_type: 'Base', language: 'French', ref_audio: silence, x_vector_only_mode: true }
+      ? { task_type: 'Base', language: 'French', ref_audio: silence, ref_text: 'Bonjour.' }
       : { task_type: 'CustomVoice', language: 'French', voice: presets[0] }),
     // Base : l'extrait et sa transcription (sans elle, seul le timbre est pris : x_vector_only_mode).
     request: ({ kind, voice, sample, language }) => (kind === 'clone'
@@ -162,11 +181,13 @@ export const VOICE_MODELS = [
 ];
 
 // Ce que la famille dit d'un modèle : sa sorte de voix, ses voix, sa place sur la carte.
-// compact : sa forme réduite pour un combo (null si la famille n'en a pas).
-export function describeVoiceModel(model) {
+// compact : sa forme réduite pour un combo (null si la famille n'en a pas, ou sur une Radeon).
+// rocm : servi par l'image radiance-omni (voice.mjs, containerHere), où seul Qwen3-TTS est validé.
+export function describeVoiceModel(model, { rocm = false } = {}) {
   const family = voiceFamilyById(model.family);
+  const served = family && (!rocm || family.rocm) ? family : null;
   const kind = family?.kind(model) ?? null;
-  return { family, kind, presets: kind === 'preset' ? family.presetVoices(model) : [], needMiB: family?.needMiB(model) ?? null, compact: family?.compact?.(model) ?? null };
+  return { family, kind, presets: kind === 'preset' ? family.presetVoices(model) : [], needMiB: served?.needMiB(model, { rocm }) ?? null, compact: rocm ? null : family?.compact?.(model) ?? null };
 }
 
 // Un dépôt Hugging Face : sa famille et ce qu'il faut savoir pour le servir, d'après config.json.

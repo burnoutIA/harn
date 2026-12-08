@@ -429,6 +429,9 @@ export const MODELS = [
     // Mesuré sur 32 Go seulement.
     needs: { vramGiB: 30, ramGiB: 32 },
     contextByVram: [[30, 153600]],
+    // Cache KV int8 : une conversation de 150k tient 17,06 Gio de la carte, quatre ~24,8 (R9700, 2026-12-08).
+    // Dans un combo avec la voix (combo.mjs), une seule.
+    kvBytesPerToken: { i8: 18_050 },
     quality: 118,
     paramsB: 26,
     reasoning: true,

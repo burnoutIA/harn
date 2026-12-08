@@ -27,8 +27,21 @@ export function setVoice(api) { voice = api; }
 let images = null;
 export function setImages(api) { images = api; }
 // Les combos (combo.mjs, comboRequest) : deux modèles gardés ensemble sur une carte.
+// list et resolve : les combos qu'on appelle par leur nom (combo-presets.mjs).
 let combos = null;
-export function setCombos(fn) { combos = fn; }
+let comboList = null;
+let comboResolve = null;
+export function setCombos(fn, { list = null, resolve = null } = {}) { combos = fn; comboList = list; comboResolve = resolve; }
+
+// Un combo nommé (« texte+voix ») : lancé au besoin (il peut falloir deux minutes), puis le modèle
+// de lui qui servira la requête, celui de texte ou sa voix.
+const isCombo = (name) => Boolean(name && combos && comboResolve?.(name));
+async function viaCombo(name, kind) {
+  const { members } = await combos('ensure', { name });
+  const member = members.find((m) => m.kind === kind);
+  if (!member) throw Object.assign(new Error(`Le combo ${name} n’a pas de ${kind === 'voice' ? 'voix' : 'modèle de texte'}`), { status: 400 });
+  return member.id;
+}
 
 // Les niveaux de Qwen3.8 sont low / medium / xhigh. Le défaut du gabarit est xhigh, le plus
 // bavard : sur un run long il épuise le budget de sortie en pleine réflexion et rend une
@@ -108,8 +121,15 @@ export function modelsList() {
         loaded: state.engines?.[id]?.status === 'ready', free: state.engines?.[id]?.status === 'ready' && inFlightOf(id) < (state.engines[id].slots ?? 1) },
     };
   });
+  // Les combos d'ici (« texte+voix ») : appelés, ils se lancent (combo-presets.mjs).
+  const now = Math.floor(Date.now() / 1000);
+  const combosHere = (comboList?.() ?? []).map((c) => ({
+    id: c.id, object: 'model', owned_by: 'harn', created: c.last?.at ? Math.floor(new Date(c.last.at).getTime() / 1000) : now,
+    meta: { name: `Combo · ${c.name}`, combo: true, models: c.models.map((m) => m.id), context: c.context, vision: c.vision, reasoning: c.reasoning,
+      loaded: c.status === 'ready', free: c.status === 'ready' },
+  }));
   // Les modèles des autres machines (peers.mjs) suivent, sous le nom « modele@machine ».
-  return { object: 'list', data: [...data, ...peerModels()] };
+  return { object: 'list', data: [...data, ...combosHere, ...peerModels()] };
 }
 
 async function readBody(req) {
@@ -178,7 +198,10 @@ export async function handleV1Upgrade(req, socket, head, { lan = false } = {}) {
   if (!voice?.stream) return refuse(socket, 503, 'Pas de voix dans ce Harn');
   let target;
   try {
-    target = await voice.stream({ model: url.searchParams.get('model'), here: lan || Boolean(req.headers['x-harn-hop']) });
+    // Un combo nommé : lancé au besoin, le flux va à sa voix.
+    let model = url.searchParams.get('model');
+    if (isCombo(model)) model = await viaCombo(model, 'voice');
+    target = await voice.stream({ model, here: lan || Boolean(req.headers['x-harn-hop']) });
   } catch (error) {
     return refuse(socket, error.status ?? 500, error.message);
   }
@@ -262,10 +285,21 @@ export async function handleV1(req, res, url, { lan = false } = {}) {
     return sendJson(res, 415, { error: { message: 'Corps attendu en JSON (Content-Type: application/json)' } }, cors);
   }
 
-  const raw = await readBody(req);
+  let raw = await readBody(req);
   let body = null;
   if (raw.length && (req.headers['content-type'] ?? '').includes('json')) {
     try { body = JSON.parse(raw); } catch { return sendJson(res, 400, { error: { message: 'JSON invalide' } }, cors); }
+  }
+
+  // Un combo appelé par son nom : lancé au besoin, puis la requête va à son modèle de texte, ou à
+  // sa voix pour /v1/audio. Avant le choix de la machine : un combo d'ici est servi ici.
+  if (url.pathname !== '/v1/images/generations' && isCombo(body?.model)) {
+    try {
+      body = { ...body, model: await viaCombo(body.model, url.pathname.startsWith('/v1/audio/') ? 'voice' : 'text') };
+      raw = Buffer.from(JSON.stringify(body));
+    } catch (error) {
+      return sendJson(res, error.status ?? 503, { error: { message: error.message } }, cors);
+    }
   }
 
   // Les images, au format d'OpenAI : la description, la taille, l'image en base64. Le modèle

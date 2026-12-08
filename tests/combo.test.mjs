@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { activate } from '../src/activation.mjs';
 import { MODELS, modelById } from '../src/catalog.mjs';
 import { comboIdleCheck, comboRequest, planCombo, startCombo, stopCombo } from '../src/combo.mjs';
+import { comboPresets, resolveCombo } from '../src/combo-presets.mjs';
+import { handleV1, modelsList, setCombos, setVoice } from '../src/gateway.mjs';
 import { defaultTuning, stopEngine } from '../src/engine.mjs';
 import { setGpuSampler } from '../src/hardware.mjs';
 import { unloadIfIdle } from '../src/idle.mjs';
@@ -215,6 +217,40 @@ test('combo d’une autre machine : relayé tel quel, sans le suffixe ; pas de m
   await assert.rejects(comboRequest('start', { models: ['c-27b', 'qwen3-tts-1.7b-base@pc2'] }), (error) => error.status === 400 && /une seule carte/.test(error.message));
   await assert.rejects(comboRequest('start', { models: ['c-27b@pc2', 'c-8b@pc2'] }, { hopped: true }), (error) => error.status === 400);
   assert.equal(getState().combo, null);
+});
+
+test('combo appelé par son nom : listé, lancé à la première requête, servi par son texte ou sa voix', LIMIT, async (t) => {
+  const name = 'c-27b+qwen3-tts-1.7b-base';
+  const calls = [];
+  setCombos(comboRequest, { list: comboPresets, resolve: resolveCombo });
+  setVoice({ start: async (options) => { calls.push(options); } });
+  const server = await new Promise((resolve) => { const s = http.createServer((req, res) => handleV1(req, res, new URL(req.url, 'http://x'))); s.listen(0, '127.0.0.1', () => resolve(s)); });
+  t.after(async () => { server.closeAllConnections(); server.close(); setCombos(null); setVoice(null); await stopCombo(); await stopEngine(); });
+  const post = (pathname, body) => fetch(`http://127.0.0.1:${server.address().port}${pathname}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+
+  assert.equal(resolveCombo('c-27b+inconnu'), null);
+  assert.equal(resolveCombo(`${name}@pc2`), null);
+  assert.deepEqual(resolveCombo('qwen3-tts-1.7b-base+c-27b').ids, ['qwen3-tts-1.7b-base', 'c-27b']);
+  // Le combo lancé plus haut est gardé dans la liste de la machine, avec ce qu'il a pris.
+  const saved = comboPresets().find((p) => p.id === name);
+  assert.equal(saved.last.context, 28672);
+  assert.equal(saved.measured, false);
+  const listed = modelsList().data.find((m) => m.id === name);
+  assert.deepEqual([listed.meta.combo, listed.meta.models, listed.meta.loaded], [true, ['c-27b', 'qwen3-tts-1.7b-base'], false]);
+
+  assert.equal(getState().combo, null);
+  const answer = await post('/v1/chat/completions', { model: name, messages: [{ role: 'user', content: 'Bonjour' }], max_tokens: 8 });
+  assert.equal(answer.status, 200, await answer.clone().text());
+  assert.equal(getState().combo.status, 'ready');
+  assert.equal(voiceActivity().running, 'qwen3-tts-1.7b-base');
+  assert.equal(getState().engines['c-27b']?.status, 'ready');
+  // La voix, sous le même nom : le combo tient déjà, elle va à son modèle de voix.
+  assert.equal((await post('/v1/audio/start', { model: name })).status, 200);
+  assert.equal(calls[0].model, 'qwen3-tts-1.7b-base');
+  // Un autre combo appelé pendant celui-ci : refusé, rien ne bouge.
+  const other = await post('/v1/chat/completions', { model: 'c-8b+qwen3-tts-1.7b-base', messages: [{ role: 'user', content: 'x' }] });
+  assert.equal(other.status, 409);
+  assert.equal(getState().combo.status, 'ready');
 });
 
 test('voix compacte : seulement pour le 1.7B de Qwen3-TTS, profil d’origine sinon', () => {

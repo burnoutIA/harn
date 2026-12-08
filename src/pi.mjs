@@ -6,6 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { internalKey } from './api-keys.mjs';
 import { displayName, modelById } from './catalog.mjs';
+import { comboPresets } from './combo-presets.mjs';
 import { agentInstructions } from './machine-doc.mjs';
 import { outputBudget, outputUsage } from './output-budget.mjs';
 import { peerModels } from './peers.mjs';
@@ -77,6 +78,15 @@ export async function configurePiDir(dir, { preferredModel = null, options = EVE
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     };
   });
+  // Les combos d'ici (« texte+voix », combo-presets.mjs) : celui de texte répond, avec son budget ;
+  // l'appeler lance le combo.
+  for (const combo of comboPresets()) {
+    const text = models.find((m) => combo.models.some((c) => c.kind === 'text' && c.id === m.id));
+    if (!text) continue;
+    const context = combo.context ?? text.contextWindow;
+    models.push({ ...text, id: combo.id, name: `Combo · ${combo.name}`, contextWindow: context, maxTokens: Math.min(text.maxTokens, Math.round(context / 2)) });
+    budgets[combo.id] = budgets[text.id];
+  }
   // Les modèles des autres machines (« modele@pc2 ») passent par la même adresse : Harn relaie.
   // Leur budget de sortie n'est pas mesuré ici : une part prudente du contexte.
   for (const remote of peerModels()) {

@@ -1337,12 +1337,48 @@ export async function installVoiceEngine(onLog = () => {}) {
   return info;
 }
 
-// Les poids d'un modèle de voix, à la révision donnée, par le hf du venv.
-export async function downloadVoiceWeights({ repo, revision, dest, venv }, onLog = () => {}) {
+// La voix sur une Radeon RDNA4 : le vLLM-Omni de pip vise Cuda. Harn construit l'image radiance-omni
+// (src/assets/radiance-omni/Containerfile : l'image de Radiance, vLLM 0.30 sur ROCm 7.14, plus
+// vLLM-Omni 0.30), dont le nom porte l'empreinte du Containerfile : modifié, il est reconstruit.
+// Validée sur une R9700 par Sophia (2026-12-08) : Qwen3-TTS 1.7B Base en flux, ~2 fois le temps réel.
+export const VOICE_CONTAINER_ASSETS = fileURLToPath(new URL('./assets/radiance-omni/', import.meta.url));
+export async function installVoiceContainer(onLog = () => {}) {
+  if (!LINUX) throw new Error('La voix n’est installée par Harn que sous Linux');
+  if (!(await run('podman', ['--version']).then(() => true, () => false))) throw new Error('La voix sur une Radeon passe par Podman : sudo apt install podman');
+  const recipe = await readFile(path.join(VOICE_CONTAINER_ASSETS, 'Containerfile'));
+  const image = `localhost/harn-radiance-omni:0.30-${createHash('sha256').update(recipe).digest('hex').slice(0, 12)}`;
+  const known = getState().runtimes?.['vllm-omni-rocm'];
+  const exists = (ref) => run('podman', ['image', 'exists', ref]).then(() => true, () => false);
+  if (known?.installedAt && known.image === image && await exists(image)) return known;
+  const dir = path.join(DIRS.runtime, 'vllm-omni-rocm');
+  await mkdir(path.join(dir, 'cache'), { recursive: true });
+  const step = voiceStep(dir, onLog);
+  if (!(await exists(image))) {
+    // L'image de Radiance, figée comme pour le moteur radiance (installRadiance).
+    let base = RADIANCE_IMAGE;
+    if (!(await exists(RADIANCE_IMAGE))) {
+      if (await exists(RADIANCE_IMAGE_ID)) base = RADIANCE_IMAGE_ID;
+      else await step('podman', ['pull', RADIANCE_IMAGE]);
+    }
+    await step('podman', ['build', '-t', image, '--build-arg', `BASE=${base}`, '-f', path.join(VOICE_CONTAINER_ASSETS, 'Containerfile'), VOICE_CONTAINER_ASSETS]);
+  }
+  const info = { kind: 'vllm-omni-rocm', image, dir, version: '0.30.0', installedAt: new Date().toISOString() };
+  update((s) => { s.runtimes['vllm-omni-rocm'] = info; });
+  return info;
+}
+
+// Les poids d'un modèle de voix, à la révision donnée, par le hf du venv (ou de l'image, image).
+export async function downloadVoiceWeights({ repo, revision, dest, venv, image = null }, onLog = () => {}) {
   if (await ready(dest)) return dest;
   await rm(dest, { recursive: true, force: true });
   await mkdir(path.dirname(dest), { recursive: true });
-  await voiceStep(path.dirname(dest), onLog)(path.join(venv, 'bin', 'hf'), ['download', repo, ...(revision ? ['--revision', revision] : []), '--local-dir', dest]);
+  const rev = revision ? ['--revision', revision] : [];
+  if (image) {
+    await voiceStep(path.dirname(dest), onLog)('podman', ['run', '--rm', '-e', 'HF_XET_HIGH_PERFORMANCE=1', '-v', `${path.dirname(dest)}:/models`,
+      '--entrypoint', '/opt/vllm/bin/hf', image, 'download', repo, ...rev, '--local-dir', `/models/${path.basename(dest)}`]);
+  } else {
+    await voiceStep(path.dirname(dest), onLog)(path.join(venv, 'bin', 'hf'), ['download', repo, ...rev, '--local-dir', dest]);
+  }
   await markReady(dest);
   return dest;
 }

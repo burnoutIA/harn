@@ -1,0 +1,34 @@
+# vLLM-Omni 0.30 sur l’image Radiance (vLLM 0.30, torch 2.12 + ROCm 7.14) : la voix de Harn sur une
+# Radeon RDNA4, où le vLLM-Omni de pip (Cuda) ne tourne pas. Construite par Harn (installVoiceContainer),
+# d’près celle de Sophia (essais/radiance-omni, validée sur une R9700 le 2026-12-08). Torch, vllm,
+# triton et transformers de Radiance restent tels quels :
+# - vllm-omni demande transformers<5.15 (Radiance a 5.15.0) : on garde celle de Radiance ;
+# - fa3-fwd (Cuda, diffusion seulement) n'est pas installé ;
+# - torchaudio n'existe pas pour torch 2.12 (s3tokenizer tire un 2.11 Cuda qui ne se charge pas) :
+#   compilé ici sur le torch de Radiance, extension processeur seulement.
+ARG BASE
+FROM ${BASE}
+
+
+# Le main de pytorch/audio au jour de la construction validée (2026-12-08) : pas de version pour torch 2.12.
+ARG TORCHAUDIO_REF=efaadd2ab0a31d871c9bb6b05262e302d07d4fe8
+
+RUN pip install --no-cache-dir --no-deps vllm-omni==0.30.0 \
+ && pip install --no-cache-dir --no-deps s3tokenizer==0.3.0 \
+ && pip install --no-cache-dir \
+      'av>=14' 'omegaconf>=2.3' diffusers==0.40.0 kernels==0.16.1 'safetensors>=0.8' accelerate==1.12.0 \
+      'soundfile>=0.13.1' 'soxr>=0.5' cache-dit==1.5.0 tqdm 'torchsde>=0.2.6' \
+      'imageio[ffmpeg]>=2.37.2' 'x-transformers>=2.12.2' 'einops>=0.8.1' 'prettytable>=3.8' aenum==3.1.16 \
+      'pyzmq>=25' 'janus>=1' 'msgpack>=1' 'pydantic>=2.1' 'pydantic-settings>=2' 'gguf>=0.10' \
+      'scipy>=1.11' 'onnxruntime>=1.23.2' tiktoken more-itertools numba cmake \
+      'torch==2.12.0+rocm7.14' 'transformers==5.15.0' 'vllm==0.30.0' \
+ && pip install --no-cache-dir --no-deps 'openai-whisper>=20250625'
+
+RUN mkdir /tmp/audio && cd /tmp/audio \
+ && python3 -c "import urllib.request; urllib.request.urlretrieve('https://github.com/pytorch/audio/archive/${TORCHAUDIO_REF}.tar.gz', 'a.tgz')" \
+ && tar xzf a.tgz --strip-components=1 \
+ && USE_CUDA=0 USE_ROCM=0 USE_FFMPEG=0 BUILD_SOX=0 pip install --no-cache-dir --no-deps --no-build-isolation -v . \
+ && rm -rf /tmp/audio
+
+RUN pip freeze | grep -iE '^(torch|torchaudio|vllm|triton|transformers)(==| @)' \
+ && python3 -c "import torch, torchaudio, vllm_omni; print('torch', torch.__version__, 'torchaudio', torchaudio.__version__, 'vllm_omni', vllm_omni.__version__); from vllm_omni.entrypoints.openai import audio_utils_mixin; print('ok')"
