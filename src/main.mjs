@@ -19,7 +19,7 @@ import { proposeEngine } from './setup.mjs';
 import { dropUnusedEngines, readModelCard } from './engines.mjs';
 import { sandboxAvailable } from './sandbox.mjs';
 import { activate, activationBlocker, busyWith, customJobState, deleteModel, installLogPath, pickHelper, inspectForMachine, inspectLoraFor, installAndTune, installCustom, installLora, refreshHardware, runAnalysis, runFirstSetup, runIq, tuneModel } from './setup.mjs';
-import { inspectRepo, loadCustomModels, parseRepo } from './custom-models.mjs';
+import { inspectRepo, installedShas, loadCustomModels, parseRepo } from './custom-models.mjs';
 import { machineDocPath, writeMachineFacts } from './machine-doc.mjs';
 import { bus, getState, loadState, save, update } from './state.mjs';
 import { applyCheck } from './system-checks.mjs';
@@ -526,7 +526,9 @@ async function api(req, res, url) {
     const chosen = report.quants.find((q) => q.quant.toUpperCase() === String(options.quant).toUpperCase());
     if (!chosen) return json(res, 400, { error: `Quantification « ${options.quant} » absente. Disponibles : ${report.quants.map((q) => q.quant).join(', ')}` });
     const projector = options.mmproj ? report.mmproj.find((m) => m.name === options.mmproj) : null;
-    const bytes = chosen.bytes + (projector?.bytes ?? 0);
+    // Un fichier déjà installé sous un autre nom (table n-gram de Qwen4) est repris, pas téléchargé.
+    const shas = installedShas();
+    const bytes = chosen.files.filter((file) => !shas.has(file.sha256)).reduce((sum, file) => sum + file.bytes, 0) + (projector?.bytes ?? 0);
     const onDisk = chosen.files.every((file) => report.local[file.name]);
     const source = onDisk ? `Fichier déjà sur cette machine (${report.local[chosen.files[0].name]}) : rien à télécharger` : `${(bytes / 1e9).toLocaleString('fr-FR', { maximumFractionDigits: 1 })} Go à télécharger depuis huggingface.co${projector ? ' (vision comprise)' : ''}`;
     const approval = requestApproval({

@@ -106,6 +106,13 @@ async function tuneModelInner(modelId, { startFrom = null, engine = null, onProg
   await stopOthers(modelId);
   // engine : le moteur imposé quand l'officiel ne sait pas charger ce modèle ({ fork, backend }).
   const startTuning = { ...(state.profiles[modelId]?.tuning ?? startingTuning(model, hardware)), ...(engine ?? {}) };
+  // Un modèle épinglé à un moteur compilé (engineOnly) dont le banc est relancé seul, avant tout réglage
+  // réussi : sans cela il partait sur le llama.cpp officiel (Qwen4 GSQ-RCO, 2026-12-09 : « unknown
+  // pre-tokenizer type: 'qwen4' »). Le backend est celui de la compilation (HIP pour RDNA Boosts).
+  if (!startTuning.fork && model.engineOnly && model.engineOnly !== 'llama') {
+    const pinned = await ensureEngine({ id: model.engineOnly }, { hardware }).catch(() => null);
+    Object.assign(startTuning, { fork: model.engineOnly, ...(pinned?.backend ? { backend: pinned.backend } : {}) });
+  }
   // Le contexte repart de l'estimation du plan : un banc passé au mauvais moment (carte encore occupée
   // par un autre moteur) l'avait réduit, et rien ne le faisait remonter. Le chargement le réduit à
   // nouveau si la marge manque vraiment.

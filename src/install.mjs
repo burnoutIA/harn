@@ -7,7 +7,7 @@ import { requestApproval } from './approvals.mjs';
 import { SANDBOX_INSTALL, sandboxAvailable } from './sandbox.mjs';
 import { tuneModel } from './bench.mjs';
 import { displayName, modelById, MODELS, ownLauncher } from './catalog.mjs';
-import { buildEntry, cardFacts, inspectLora, inspectRepo, loraModelId, registerLoraModel, registerModel, unregisterModel } from './custom-models.mjs';
+import { buildEntry, cardFacts, inspectLora, inspectRepo, installedShas, loraModelId, registerLoraModel, registerModel, unregisterModel } from './custom-models.mjs';
 import { download } from './download.mjs';
 import { stopEngine } from './engine.mjs';
 import { CHALLENGE_STACK_DIRS, strataTakes } from './runtimes.mjs';
@@ -139,9 +139,15 @@ export function installCustom({ url, quant, mmproj = null, sampling = null, name
     }
     const { id } = buildEntry({ repo: report.repo, quant: chosen, profile: report.profile });
     if (getState().models[id]?.installedAt) throw new Error(`Ce modèle est déjà installé (${displayName(modelById(id))}) : rien à ajouter`);
-    const entry = await registerModel({ repo: report.repo, quant: chosen, profile: report.profile, mmproj: projector, mtpDraft: report.mtpDraft, dspark: strata ? null : report.dspark, sampling, strata, name, card, engineOnly: required?.sheet.id ?? null });
+    // Le tokeniseur « qwen4 » (Qwen4-35B-A3B) : le llama.cpp officiel ne le lit qu'à partir de b12977, RDNA
+    // Boosts le lit grâce au correctif de Harn. Sur une Radeon où ce dernier est là, c'est lui qui sert.
+    const byTokenizer = !strata && report.profile.tokenizerPre === 'qwen4' && (await enginesFor(report.profile.arch))?.some((e) => e.id === 'rdnaboosts') ? 'rdnaboosts' : null;
+    const entry = await registerModel({ repo: report.repo, quant: chosen, profile: report.profile, mmproj: projector, mtpDraft: report.mtpDraft, dspark: strata ? null : report.dspark, sampling, strata, name, card, engineOnly: required?.sheet.id ?? byTokenizer });
     const onDisk = chosen.files.every((file) => report.local[file.name]);
-    return benchAndTest(entry, onProgress, onDisk ? 'Fichier déjà sur cette machine : rien à télécharger' : `Téléchargement de ${(chosen.bytes / 1e9).toFixed(1)} Go`);
+    // Un fichier déjà installé sous un autre nom (table n-gram de Qwen4) est repris, pas téléchargé.
+    const shas = installedShas();
+    const toFetch = chosen.files.filter((file) => !shas.has(file.sha256)).reduce((sum, file) => sum + file.bytes, 0) + (projector?.bytes ?? 0);
+    return benchAndTest(entry, onProgress, onDisk ? 'Fichier déjà sur cette machine : rien à télécharger' : `Téléchargement de ${(toFetch / 1e9).toFixed(1)} Go`);
   });
 }
 

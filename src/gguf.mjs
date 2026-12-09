@@ -66,7 +66,20 @@ function parse(buffer) {
     const type = r.u32();
     meta[key] = r.value(type);
   }
-  return { version, tensors, meta };
+  // La table des tenseurs suit : nom, dimensions, type, position. La taille d'un tenseur = l'écart jusqu'au
+  // suivant (le dernier reste inconnu). Sert à peser la table n-gram de Qwen4 quand elle est dans le même
+  // fichier que le reste (orcarouter, Mix-33G : 10,7 Gio sur 30,8).
+  const offsets = [];
+  for (let i = 0; i < tensors; i += 1) {
+    const name = r.string();
+    const dims = r.u32();
+    r.need(8 * dims + 12);
+    r.pos += 8 * dims + 4;
+    offsets.push([r.u64(), name]);
+  }
+  offsets.sort((a, b) => a[0] - b[0]);
+  const tensorBytes = Object.fromEntries(offsets.slice(0, -1).map(([at, name], i) => [name, offsets[i + 1][0] - at]));
+  return { version, tensors, meta, tensorBytes };
 }
 
 export async function readGgufMetadata(url, headers = {}) {
@@ -106,8 +119,14 @@ export async function readGgufFile(file) {
   throw new Error('En-tête GGUF trop grand');
 }
 
+function templateEfforts(template) {
+  const list = typeof template === 'string' ? template.match(/reasoning_effort\s+not\s+in\s*[([]([^)\]]*)[)\]]/)?.[1] : null;
+  const levels = list ? [...list.matchAll(/['"]([a-z]+)['"]/g)].map((m) => m[1]) : [];
+  return levels.length ? levels : null;
+}
+
 // Ce qui compte pour l'inférence, tiré des métadonnées.
-export function profileFromMetadata({ meta }) {
+export function profileFromMetadata({ meta, tensorBytes = {} }) {
   const arch = meta['general.architecture'];
   const get = (key) => meta[`${arch}.${key}`];
   const layers = get('block_count') ?? 0;
@@ -149,6 +168,11 @@ export function profileFromMetadata({ meta }) {
     // refuse le modèle (Strata) ou le lirait de travers.
     tokenizerPre: meta['tokenizer.ggml.pre'] ?? null,
     // q8_0 = 34 octets pour 32 valeurs, q4_0 = 18 : rapports à f16 (64 octets).
+    // La table n-gram (Qwen4 : per_layer_token_embd) quand elle est dans ce fichier : elle reste en RAM.
+    ngramTableBytes: tensorBytes['per_layer_token_embd.weight'] ?? null,
+    // Les niveaux de réflexion que le gabarit accepte, quand il les liste (Qwen4 : « reasoning_effort not in
+    // ('xhigh', 'high', 'low', 'off') » puis raise_exception) : envoyer « medium » le ferait échouer (erreur 500).
+    reasoningLevels: templateEfforts(meta['tokenizer.chat_template']),
     kvBytesPerToken: { f16: Math.round(f16PerToken), q8_0: Math.round(f16PerToken * 34 / 64), q4_0: Math.round(f16PerToken * 18 / 64) },
   };
 }

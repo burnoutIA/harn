@@ -36,6 +36,14 @@ const QUANT = /(?:^|[-_.])((?:UD-)?(?:IQ\d_[A-Z]+|Q\d_K(?:_[A-Z]+)?|Q\d_\d|MXFP4
 // quantification des poids : « MTP/gemma-4-12B-it-MTP-Q8_0.gguf » n'est pas une Q8_0 du modèle).
 const MTP_DRAFT = /mtp[-_]?draft|(^|\/)mtp\//i;
 const SHARD = /-(\d{5})-of-(\d{5})\.gguf$/i;
+const TABLE = /(^|\/)(ngram|engram)[^/]*\/|(^|[-_.\/])(ngram|engram)[-_.][^/]*\.gguf$/i;
+// Empreintes des fichiers des modèles installés : un fichier identique se reprend par lien physique.
+// L'empreinte publiée d'un fichier du dépôt ; un dépôt à accès restreint la masque (« **** ») sans jeton.
+const oid = (f) => (/^[0-9a-f]{64}$/i.test(f.lfs?.oid ?? '') ? f.lfs.oid : null);
+export function installedShas() {
+  const models = getState()?.models ?? {};
+  return new Set(MODELS.filter((m) => models[m.id]?.installedAt).flatMap((m) => (m.files ?? []).map((f) => f.sha256)).filter((sha) => sha && /^[0-9a-f]{64}$/i.test(sha)));
+}
 // Architectures des brouillons de spéculation (DFlash/DSpark, têtes MTP de Gemma 4, EAGLE).
 const DRAFT_ARCH = /^(dflash|dspark|eagle\d*)$|-assistant$/i;
 // Aucune quantification ne descend sous ~1,5 bit par poids (IQ1_S) : un fichier bien plus petit
@@ -60,22 +68,51 @@ export async function inspectRepo(input) {
   const mainline = tree.filter((f) => f.type === 'file' && MAINLINE.test(f.path));
   const replaced = new Set(mainline.map((f) => path.basename(f.path).replace(/\.gguf_file$/i, '.gguf').toLowerCase()));
   const files = [...tree.filter((f) => f.type === 'file' && /\.gguf$/i.test(f.path) && !(f.path === path.basename(f.path) && replaced.has(f.path.toLowerCase()))), ...mainline];
-  const mmproj = files.filter((f) => /mmproj/i.test(f.path)).map((f) => ({ name: f.path, bytes: f.size, sha256: f.lfs?.oid ?? null }));
+  const mmproj = files.filter((f) => /mmproj/i.test(f.path)).map((f) => ({ name: f.path, bytes: f.size, sha256: oid(f) }));
   // La tête MTP livrée dans un fichier à part (« …-MTP-draft.gguf ») : les poids ne la contiennent
   // pas, le moteur la charge comme brouillon de spéculation, quelle que soit la quantification.
-  const drafts = files.filter((f) => MTP_DRAFT.test(f.path)).map((f) => ({ name: f.path, bytes: f.size, sha256: f.lfs?.oid ?? null }));
+  const drafts = files.filter((f) => MTP_DRAFT.test(f.path)).map((f) => ({ name: f.path, bytes: f.size, sha256: oid(f) }));
   // Le brouillon DSpark (Inkling 2 : « dspark-Inkling-2-Mini-Q8_0.gguf », 0,4 Go) : essayé au banc
   // (--spec-type draft-dspark), sur un moteur qui le connaît (PR #32218 de llama.cpp).
-  const sparks = files.filter((f) => /^dspark[-_]/i.test(path.basename(f.path))).map((f) => ({ name: f.path, bytes: f.size, sha256: f.lfs?.oid ?? null }));
+  const sparks = files.filter((f) => /^dspark[-_]/i.test(path.basename(f.path))).map((f) => ({ name: f.path, bytes: f.size, sha256: oid(f) }));
+  // La table n-gram (engram) de Qwen4, rangée une fois pour toutes les quantifications (ISTA-DASLab :
+  // « ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf ») : c'est le fichier 2 sur 2 de chacune, pas une quantification.
+  const tables = files.filter((f) => TABLE.test(f.path)).map((f) => ({ name: f.path, bytes: f.size, sha256: oid(f) }));
   const groups = new Map();
+  // Nom d'une quantification sans type reconnu (orcarouter : « Qwen4-35B-A3B-abliterated-Mix-33G ») : ce qui suit
+  // le nom du dépôt (« MIX-33G »), sinon le nom du fichier entier.
+  const stem = repo.split('/')[1].replace(/[-_.]?gguf$/i, '').toLowerCase();
+  const quantName = (base) => {
+    const name = path.basename(base, '.gguf');
+    return name.toLowerCase().startsWith(`${stem}-`) && name.length > stem.length + 1 ? name.slice(stem.length + 1) : name;
+  };
   // Les têtes MTP et brouillons de spéculation sont des fichiers annexes, pas des quantifications.
-  for (const file of files.filter((f) => !/mmproj|imatrix/i.test(f.path) && !MTP_DRAFT.test(f.path) && !/(^|\/)(mtp|draft|dflash|dspark|eagle\d*)[-_/]/i.test(f.path))) {
+  for (const file of files.filter((f) => !/mmproj|imatrix/i.test(f.path) && !MTP_DRAFT.test(f.path) && !TABLE.test(f.path) && !/(^|\/)(mtp|draft|dflash|dspark|eagle\d*)[-_/]/i.test(f.path))) {
     const base = file.path.replace(SHARD, '.gguf');
-    const quant = (path.basename(base).match(QUANT)?.[1] ?? path.basename(base, '.gguf')).toUpperCase();
+    const quant = (path.basename(base).match(QUANT)?.[1] ?? quantName(base)).toUpperCase();
     const group = groups.get(base) ?? { quant, files: [], bytes: 0 };
-    group.files.push({ name: file.path, bytes: file.size, sha256: file.lfs?.oid ?? null });
+    group.files.push({ name: file.path, bytes: file.size, sha256: oid(file) });
     group.bytes += file.size;
     groups.set(base, group);
+  }
+  // Une quantification livrée sans son fichier 2 sur 2 le reçoit sous le nom attendu par le moteur, pris à la
+  // table (« remote ») : celle déjà installée ici si l'une l'est (même empreinte), sinon la Q8_0, deux fois
+  // plus légère que la BF16 pour une erreur relative de 0,5 % sur une table lue ligne à ligne.
+  const table = tables.find((t) => t.sha256 && installedShas().has(t.sha256)) ?? tables.find((t) => /Q8_0/i.test(t.name)) ?? tables[0];
+  if (table) {
+    for (const group of groups.values()) {
+      const first = group.files.find((f) => /-00001-of-00002\.gguf$/i.test(f.name));
+      if (group.files.length !== 1 || !first) continue;
+      group.files.push({ name: first.name.replace(/-00001-of-00002\.gguf$/i, '-00002-of-00002.gguf'), remote: table.name, bytes: table.bytes, sha256: table.sha256 });
+      group.bytes += table.bytes;
+    }
+  }
+  // Même quantification à la racine et dans un dossier (AtomicChat : « recompute-20261205/gguf/…-IQ3_S ») :
+  // celle du dossier prend le nom du dossier en préfixe, sinon on ne pourrait choisir qu'une des deux.
+  const seen = new Map();
+  for (const [base, group] of groups) seen.set(group.quant, [...(seen.get(group.quant) ?? []), base]);
+  for (const [base, group] of groups) {
+    if (seen.get(group.quant).length > 1 && base.includes('/')) group.quant = `${base.split('/')[0].toUpperCase()}/${group.quant}`;
   }
   const all = [...groups.values()].map((g) => ({ ...g, files: g.files.sort((a, b) => a.name.localeCompare(b.name)) })).sort((a, b) => a.bytes - b.bytes);
   if (!all.length) throw new Error('Aucun fichier GGUF dans ce dépôt : Harn ne sait servir que des GGUF (llama.cpp).');
@@ -144,6 +181,11 @@ function normalizeSampling(sampling) {
 // raisonnement de son gabarit (Olala : disabled, low, medium, high), et les mises en garde à garder
 // avec le modèle (« use bf16 on GPUs »).
 export const REASONING_LEVELS = ['disabled', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+// Les niveaux lus dans le gabarit, de la plus faible à la plus forte ; « off » coupe la réflexion (enable_thinking).
+const fromTemplate = (levels) => {
+  const known = REASONING_LEVELS.filter((l) => levels?.includes(l));
+  return known.length ? known : null;
+};
 export function cardFacts(card) {
   if (!card) return null;
   const maxContext = Number.isInteger(card.maxContext) && card.maxContext >= 2048 && card.maxContext <= 1 << 21 ? card.maxContext : null;
@@ -170,7 +212,8 @@ export function buildEntry({ repo, quant, profile, mmproj = null, mtpDraft = nul
     id,
     custom: true,
     addedAt: new Date().toISOString(),
-    name: name ?? profile.name ?? repo.split('/')[1],
+    // « Model » (orcarouter) ou vide dans general.name : le nom du dépôt dit mieux ce que c'est.
+    name: name ?? (/^(model|llm|base)?$/i.test(profile.name?.trim() ?? '') ? null : profile.name) ?? repo.split('/')[1].replace(/[-_.]?gguf$/i, ''),
     variant: `${quant.quant}${profile.mtp || mtpDraft ? ' · MTP' : ''}${profile.experts ? ' · MoE' : ''}`,
     tagline: tagline ?? `Ajouté depuis huggingface.co/${repo}.`,
     engine: 'llama',
@@ -189,7 +232,7 @@ export function buildEntry({ repo, quant, profile, mmproj = null, mtpDraft = nul
     mtp: profile.mtp || Boolean(mtpDraft),
     moe: profile.experts ? { experts: profile.experts, used: profile.expertsUsed } : null,
     sampling: normalizeSampling({ temperature: 0.7, top_p: 0.95, top_k: 20, min_p: 0, ...(sampling ?? {}) }),
-    reasoningLevels: facts?.reasoningLevels ?? ['low', 'medium', 'xhigh'],
+    reasoningLevels: facts?.reasoningLevels ?? fromTemplate(profile.reasoningLevels) ?? ['low', 'medium', 'xhigh'],
     cardNotes: facts?.notes ?? undefined,
     evidence: null,
     profile: facts?.maxContext ? { ...profile, maxContext: facts.maxContext } : profile,
@@ -202,7 +245,8 @@ export function buildEntry({ repo, quant, profile, mmproj = null, mtpDraft = nul
   // Sinon (Q8_0, 35,6 Gio) seules les couches denses y vont, le cache d'experts du moteur prend le reste :
   // 62-68 tok/s sans brouillon, prompt ~400-800.
   if (!strata && profile.arch === 'qwen4exp' && profile.experts) {
-    const trunk = quant.files.length > 1 ? quant.files[0].bytes : bytes;
+    // Table à part (fichier 2 sur 2) ou dans le même fichier (orcarouter) : le tronc est le reste.
+    const trunk = quant.files.length > 1 ? quant.files[0].bytes : bytes - (profile.ngramTableBytes ?? 0);
     const vramGiB = (getState()?.hardware?.primary?.vramMiB ?? 0) / 1024;
     const table = { hostTensors: ['per_layer_token_embd'] };
     if (vramGiB && trunk / 1024 ** 3 + 3 <= vramGiB) {
@@ -241,7 +285,7 @@ async function adapterFiles(repo) {
   for (const file of tree.filter((f) => f.type === 'file' && /\.gguf$/i.test(f.path) && f.size <= ADAPTER_MAX_BYTES && !/mmproj/i.test(f.path))) {
     const { meta } = await readGgufMetadata(`${HF}/${repo}/resolve/main/${encodeURIComponent(file.path).replace(/%2F/g, '/')}`).catch(() => ({ meta: {} }));
     if (meta['general.type'] !== 'adapter' || meta['adapter.type'] !== 'lora') continue;
-    found.push({ name: file.path, bytes: file.size, sha256: file.lfs?.oid ?? null, arch: meta['general.architecture'] ?? null, alpha: meta['adapter.lora.alpha'] ?? null, baseName: meta['general.base_model.0.name'] ?? null });
+    found.push({ name: file.path, bytes: file.size, sha256: oid(file), arch: meta['general.architecture'] ?? null, alpha: meta['adapter.lora.alpha'] ?? null, baseName: meta['general.base_model.0.name'] ?? null });
   }
   return found;
 }

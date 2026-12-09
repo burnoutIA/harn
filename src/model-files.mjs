@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { appendFile, mkdir as makeDir, readFile } from 'node:fs/promises';
+import { appendFile, mkdir as makeDir, readFile, stat } from 'node:fs/promises';
 import { MODELS, displayName, downloadUrl, hfSha256 } from './catalog.mjs';
 import { download } from './download.mjs';
 import { adoptLocalCopy, findLocalCopies } from './local-files.mjs';
@@ -43,6 +43,15 @@ export async function installModelFiles(model, { ggufDir: forcedDir = null } = {
       return;
     }
     const local = await findLocalCopies(model.engine === 'strata' && !model.strataPack ? model.files : files);
+    // Même contenu sous un autre nom dans un modèle installé (la table n-gram de Qwen4, commune à toutes ses
+    // quantifications et à tous les dépôts) : repris par lien physique au lieu d'un nouveau téléchargement.
+    for (const file of files.filter((f) => !local[f.name] && f.sha256)) {
+      const owner = MODELS.find((m) => m.id !== model.id && getState().models[m.id]?.installedAt && m.files?.some((f) => f.sha256 === file.sha256));
+      if (!owner) continue;
+      const theirs = owner.files.find((f) => f.sha256 === file.sha256);
+      const where = getState().models[owner.id].paths?.[theirs.name] ?? path.join(DIRS.models, owner.id, theirs.name);
+      if ((await stat(where).catch(() => null))?.size === file.bytes) local[file.name] = where;
+    }
     if (model.engine === 'strata' && !model.strataPack) {
       const context = assess(model, getState().hardware).context;
       const shards = model.files.map((file) => local[file.name]).filter(Boolean);
