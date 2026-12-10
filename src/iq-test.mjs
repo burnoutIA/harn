@@ -20,12 +20,15 @@ import { PORTS } from './paths.mjs';
 // bavard n'est pas moins juste, il est plus lent à l'usage ; la note globale en tient compte via
 // le temps de réponse). Une réponse coupée faute de budget compte en revanche comme ratée.
 
-export const IQ_VERSION = 4;
+export const IQ_VERSION = 5;
 export const WEIGHTS = { outils: 35, code: 25, raisonnement: 20, contexte: 10, honnetete: 10 };
 export const TIER_POINTS = { plancher: 40, difficile: 35, limite: 25, expert: 25 };
 export const MAX_SCORE = 125;
 const GATE = 0.5;
-const BUDGET = { plancher: 4000, difficile: 6000, limite: 8000, expert: 10000 };
+// v5 : limite 8 000 → 12 000 et expert 10 000 → 16 000. Qwen4-35B-A3B (réflexion « high ») tenait 6 000 tokens
+// sur boucle-evenements : llamAmpere fermait sa réflexion à 6 000 pour garder 2 000 à la réponse, qui sortait
+// fausse ; le domaine tombait de 117 à 75. 5 % des réponses touchaient le plafond (2026-12-10, 7 modèles).
+const BUDGET = { plancher: 4000, difficile: 6000, limite: 12000, expert: 16000 };
 
 // Longueur de réflexion : tokens par réponse au palier difficile, le seul que tous les modèles
 // jouent (un modèle fort joue aussi le palier limite, un faible le plancher : la moyenne sur tout
@@ -251,6 +254,10 @@ const CODE = {
   limite: [
     // Vérifié avec Node : « 15836742 ».
     { kind: 'qa', id: 'boucle-evenements', theme: 'Ordre d’exécution asynchrone', q: 'Dans quel ordre ce code JavaScript (Node.js) affiche-t-il les chiffres ? Réponds par les chiffres collés, sans séparateur.\n\nconsole.log(\'1\');\nsetTimeout(() => console.log(\'2\'), 0);\nPromise.resolve().then(() => console.log(\'3\')).then(() => console.log(\'4\'));\n(async () => { console.log(\'5\'); await null; console.log(\'6\'); })();\nqueueMicrotask(() => console.log(\'7\'));\nconsole.log(\'8\');', ok: (a) => /^15836742$/.test(strip(a).replace(/[\s,-]/g, '')) },
+    // Vérifié avec Node : « 9333012 » (microtâche avant les minuteries ; var partagé, let par tour).
+    { kind: 'qa', id: 'portee-minuteries', theme: 'Portée des variables et minuteries', q: 'Qu’affiche ce code JavaScript (Node.js) ? Donne la sortie exacte.\n\nconst out = [];\nfor (var i = 0; i < 3; i++) setTimeout(() => out.push(i), 0);\nfor (let j = 0; j < 3; j++) setTimeout(() => out.push(j), 0);\nPromise.resolve().then(() => out.push(9));\nsetTimeout(() => console.log(out.join(\'\')), 0);', ok: (a) => /^9333012$/.test(strip(a).replace(/[\s,'"-]/g, '')) },
+    // Vérifié en exécutant le code : « 18 0 15 » (liaison tardive de i, générateur épuisé au second sum).
+    { kind: 'qa', id: 'liaison-tardive', theme: 'Fermetures et générateurs Python', q: 'Que affiche ce code Python ? Donne la sortie exacte.\n\nfs = [lambda x: x * i for i in range(1, 4)]\ngen = (f(2) for f in fs)\nprint(sum(gen), sum(gen), fs[0](5))', ok: (a) => /^18 0 15$/.test(strip(a).replace(/\s+/g, ' ')) },
   ],
   expert: [
     // Écrire du code : exécuté dans une bulle (iq-code.mjs) contre les tests de src/iq-bank/.
@@ -464,8 +471,10 @@ export async function adaptive(play) {
     tiers.plancher = { ratio: await play('plancher'), played: true };
     tiers.limite = { ratio: 0, played: false };
   }
-  // Domaine à 100 (difficile et limite entièrement réussis) : on monte au palier expert.
-  const perfect = d >= 0.999 && tiers.limite.ratio >= 0.999;
+  // Difficile entièrement réussi et limite aux deux tiers (v5 ; avant : limite à 100 %) : on monte au palier
+  // expert. Avec trois épreuves au palier limite du code, une seule erreur n'y ferme plus la porte. Les
+  // paliers limite à une épreuve (raisonnement, contexte, honnêteté) demandent toujours celle-ci.
+  const perfect = d >= 0.999 && tiers.limite.ratio >= 0.66;
   tiers.expert = perfect ? { ratio: await play('expert'), played: true } : { ratio: 0, played: false };
   const points = Object.entries(TIER_POINTS).reduce((sum, [tier, max]) => sum + tiers[tier].ratio * max, 0);
   const level = tiers.expert.ratio >= GATE ? 'expert' : tiers.limite.ratio >= GATE ? 'limite' : d >= GATE ? 'difficile' : tiers.plancher.ratio >= GATE ? 'plancher' : 'aucun';
@@ -561,6 +570,10 @@ async function runItem(modelId, item, maxTokens, env, track) {
   throw new Error(`épreuve inconnue : ${item.kind}`);
 }
 
+// Les réponses d'un moteur qui n'est plus là : llama-server (« server is shutting down »), Strata et vLLM
+// (« this instance is draining »), le relais de Harn (« Moteur injoignable »).
+const ENGINE_GONE = /Moteur injoignable|server is shutting down|instance is draining|ECONNREFUSED|fetch failed/i;
+
 export async function runIqTest(modelId, { context = 32768, onProgress = () => {} } = {}) {
   const started = Date.now();
   const answers = [];
@@ -590,6 +603,10 @@ export async function runIqTest(modelId, { context = 32768, onProgress = () => {
           points += result.score;
           counted += 1;
         } catch (error) {
+          // Le moteur arrêté en route (banc d'un autre modèle, redémarrage de Harn, carte libérée) : le
+          // test est abandonné plutôt que de compter 0 à toutes les épreuves restantes, et le score
+          // d'avant reste. Qwen4 ATX (2026-12-10) et Flash-Next (2026-11-25) en avaient gardé 73 et 41.
+          if (ENGINE_GONE.test(error.message)) throw new Error(`Test interrompu : le moteur s’est arrêté pendant l’épreuve ${answers.length + 1} (${error.message})`);
           answers.push({ category, tier, id: item.id, theme: item.theme, score: 0, error: error.message });
           counted += 1;
         }

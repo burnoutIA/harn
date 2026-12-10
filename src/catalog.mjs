@@ -475,6 +475,114 @@ export const MODELS = [
     evidence: { gpu: 'AMD Radeon AI PRO R9700', tps4k: 319, note: 'Radiance 2.5.0 + 6 correctifs Spizzerp, HIP gfx1201, ROCm 10.1, KV i8, DFlash2 + copies, 200k × 4 : code ~319 tok/s, prose ~199 (température 1) ; préremplissage ~9 600 tok/s' },
   },
   {
+    // Inkling 2 Mini dans le fichier ATX de JakeATX, servi par llamAmpere (RTX 30 sous Linux, compilé ici) :
+    // experts NVFP4 et le reste en Q8 (5,4 bits par poids), KV SJ-KVaRN 4 bits et le brouillon DSpark
+    // de l'auteur, posé à côté du modèle, que llamAmpere prend seul (selfTuned). Ces fichiers ne se
+    // chargent qu'avec llamAmpere. Chiffres de l'auteur (3090 Ti à 350 W, ramenés à une 3090, llamAmpere
+    // v0.7.5) : 185 tok/s après 3k de prompt, 179 à 32k, 142 à 100k ; préremplissage ~2 460 tok/s à 100k ;
+    // KLD 0,0032 contre le modèle d'origine (même premier mot à 98,1 %). llama.cpp officiel : 51 / 48 / 33.
+    id: 'inkling-2-mini-atx-llamampere',
+    name: 'Inkling 2 Mini',
+    variant: 'ATX 5.4bpw + DSpark · llamAmpere',
+    tagline: 'Le MoE en boucle de Thinking Machines dans le fichier ATX de JakeATX, servi par llamAmpere (RTX série 30) : 150k, la vision et le brouillon DSpark, ~185 tok/s annoncés sur une 3090.',
+    engine: 'llama',
+    engineOnly: 'llamampere',
+    selfTuned: {
+      // auto : le brouillon trouvé à côté du modèle (table arch-defaults de llamAmpere) ; plain : sans brouillon.
+      arms: { auto: { label: 'réglages de llamAmpere (DSpark)', args: [] }, plain: { label: 'sans brouillon', args: ['--spec-type', 'none'] } },
+    },
+    repo: 'jakeatx/Inkling-2-Mini-ATX-GGUF',
+    files: [
+      { name: 'Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf', bytes: 17_557_184_320, sha256: '866b518988bb4ef349521cb0557694c562e4d4b6df193b3f05130fa1c2f4f4c4' },
+      { name: 'Inkling-2-Mini-ATX-Drafter-Q8_0.gguf', bytes: 453_522_464, sha256: '34075fcacd5b93f74c2e5ab7f31ac64de1f7a7d1c14183b9d4a51e557ea45dd2' },
+    ],
+    mmproj: { repo: 'jakeatx/Inkling-2-Mini-ATX-GGUF', name: 'mmproj-Inkling-2-Mini-F16.gguf', bytes: 639_348_192, sha256: 'b404b54d18491fe9ece1490640ca3296f73b70931a8f4151dad1f372b4405aa4' },
+    needs: { vramGiB: 23, ramGiB: 16, nvidiaCc: 8.6 },
+    contextByVram: [[23, 153600]],
+    quality: 115,
+    paramsB: 26,
+    reasoning: true,
+    vision: true,
+    moe: null,
+    sampling: { temperature: 1, top_p: 1, top_k: 0, min_p: 0 },
+    reasoningLevels: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+    evidence: { gpu: 'NVIDIA GeForce RTX 3090', tps4k: 185, tps100k: 142, note: 'chiffres de l’auteur : llamAmpere v0.7.5, preset 24ink, KV sjkvarn4, DSpark ; 3090 Ti à 350 W ramenée à une 3090' },
+  },
+  {
+    // Swift Inkling 2 Mini (UkisAI, Apache 2.0) : Inkling 2 Mini ré-entraîné contre la sur-réflexion, 40 à 60 %
+    // de tokens de réflexion en moins pour moins de 1 % de perte selon UkisAI (GPQA-Diamond 85,5 contre 86,7 ;
+    // LiveCodeBench v6 86,0 contre 86,4). Dans le fichier ATX de JakeATX (même recette que la fiche
+    // précédente, KLD 0,0033, même premier mot à 98,0 %), avec son brouillon DSpark accordé à Swift (54 %
+    // d'acceptation contre 42 % avec celui d'Inkling, +8 % en génération). Le brouillon ne porte pas le nom
+    // que la table de llamAmpere cherche : la commande de l'auteur, --preset 24ink et -md.
+    id: 'swift-inkling-2-mini-atx-llamampere',
+    name: 'Swift Inkling 2 Mini',
+    variant: 'ATX 5.4bpw + DSpark · llamAmpere',
+    tagline: 'Inkling 2 Mini ré-entraîné par UkisAI pour réfléchir moitié moins longtemps, dans le fichier ATX de JakeATX servi par llamAmpere (RTX série 30) : 150k, la vision et son brouillon DSpark.',
+    engine: 'llama',
+    engineOnly: 'llamampere',
+    selfTuned: {
+      arms: {
+        auto: { label: 'preset 24ink (DSpark Swift)', args: ['--preset', '24ink'], draft: true },
+        plain: { label: 'sans brouillon', args: ['--spec-type', 'none'] },
+      },
+    },
+    repo: 'jakeatx/Swift-Inkling-2-Mini-ATX-24GB-5.4bpw-GGUF',
+    files: [
+      { name: 'Swift-Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf', bytes: 17_557_184_320, sha256: '77a5cadb2989fc4bddc916aba9ab2365cda047e1b7ec5b2a27c744c7523723b5' },
+      { name: 'Swift-Inkling-2-Mini-ATX-Drafter-Q8_0.gguf', bytes: 453_522_464, sha256: '4ae6c5cef560670891b1cc18ef475119d8f390cadebbef75d453292ea69aadcd', draft: true },
+    ],
+    mmproj: { repo: 'jakeatx/Swift-Inkling-2-Mini-ATX-24GB-5.4bpw-GGUF', name: 'mmproj-Inkling-2-Mini-F16.gguf', bytes: 639_348_192, sha256: 'b404b54d18491fe9ece1490640ca3296f73b70931a8f4151dad1f372b4405aa4' },
+    needs: { vramGiB: 23, ramGiB: 16, nvidiaCc: 8.6 },
+    contextByVram: [[23, 153600]],
+    quality: 115,
+    paramsB: 26,
+    reasoning: true,
+    vision: true,
+    moe: null,
+    // Réglages d'évaluation d'UkisAI.
+    sampling: { temperature: 1, top_p: 0.95, top_k: 20, min_p: 0 },
+    reasoningLevels: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+    evidence: { gpu: 'NVIDIA GeForce RTX 3090', tps4k: 137, tps100k: 142, note: 'estimation : la fiche Inkling ATX mesurée ici (137 tok/s en code), l’auteur annonce +8 % avec le brouillon Swift' },
+  },
+  {
+    // Qwen4-35B-A3B dans le fichier ATX 24 Go de JakeATX (4,6 bits par poids, tête MTP du 7 décembre), servi par
+    // llamAmpere : la table n-gram (PLE, 8 bits, 21,8 Go) passée par --ple et lue depuis le disque (rien
+    // d'épinglé en RAM), le brouillon DFlash2 posé à côté du modèle (llamAmpere le prend seul à une session
+    // quand il tient, sinon sa tête MTP adaptative). Ces fichiers ne se chargent qu'avec llamAmpere (v0.8.1+).
+    // Chiffres de l'auteur (3090 à 350 W, v0.8.2.2, 100k de prompt) : 305 tok/s en code et agentique, 343
+    // sur le mélange de six graines ; préremplissage ~5 900 tok/s ; KLD 0,017 (même premier mot à 95,8 %).
+    // Strata 0.2.28 : 235 ; llama.cpp officiel : 96.
+    id: 'qwen4-35b-a3b-atx-llamampere',
+    name: 'Qwen4-35B-A3B',
+    variant: 'ATX 4.6bpw + DFlash2 · llamAmpere',
+    tagline: 'Le MoE vision d’Alibaba (35B, 3B actifs) dans le fichier ATX de JakeATX, servi par llamAmpere (RTX série 30) : 150k, la vision et DFlash2, ~300 tok/s annoncés à 100k sur une 3090.',
+    engine: 'llama',
+    engineOnly: 'llamampere',
+    selfTuned: {
+      // auto : DFlash2 à côté du modèle quand il tient ; mtp : la tête MTP adaptative seule.
+      arms: { auto: { label: 'réglages de llamAmpere (DFlash2)', args: [] }, mtp: { label: 'MTP adaptatif', args: ['--spec-type', 'draft-mtp-adaptive'] } },
+    },
+    repo: 'jakeatx/Qwen4-35B-A3B-ATX-24GB-4.6bpw-GGUF',
+    files: [
+      { name: 'Qwen4-35B-A3B-ATX-24GB-4.6bpw.gguf', bytes: 20_468_150_688, sha256: '00aaab969887234d43d7029bc32aa5a8c6d13c93d2f4edab12309a1b495185aa' },
+      { name: 'Qwen4-35B-A3B-Dflash2-Q5_K_M.gguf', bytes: 346_120_864, sha256: 'bbdcdd62218482022d58815521accdf676bd1126cc529b0fd67f78f5e63862d3' },
+      { repo: 'jakeatx/Qwen4-35B-A3B-ATX-Companions-GGUF', name: 'qwen4_ple_q8_0.gguf', bytes: 21_760_490_304, sha256: '02ee2551dd0e7f93f01be55c39e1dbec06799ab22430d68838fcdad0d439567c', ple: true },
+    ],
+    mmproj: { repo: 'jakeatx/Qwen4-35B-A3B-ATX-Companions-GGUF', name: 'mmproj-Qwen4-35B-A3B-BF16.gguf', bytes: 902_822_368, sha256: '1beaf1fe78ba5a6adfbcf3dd58e40997562f015bb1c126253d55fd11f4d186ab' },
+    needs: { vramGiB: 23, ramGiB: 16, nvidiaCc: 8.6 },
+    contextByVram: [[23, 153600]],
+    quality: 124,
+    paramsB: 35,
+    reasoning: true,
+    vision: true,
+    mtp: true,
+    moe: { experts: 256, used: 8 },
+    sampling: { temperature: 1, top_p: 0.95, top_k: 20, min_p: 0 },
+    reasoningLevels: ['low', 'high', 'xhigh'],
+    evidence: { gpu: 'NVIDIA GeForce RTX 3090', tps4k: 305, tps100k: 305, note: 'chiffres de l’auteur : llamAmpere v0.8.2.2, KV sjkvarn4, table n-gram 8 bits, 100k : code + agentique 305 tok/s, mélange 343 ; préremplissage ~5 900 tok/s' },
+  },
+  {
     // LFM3 1.7B de Liquid AI, point de contrôle QAD (distillé pour retrouver en Q4_0 la justesse du
     // BF16), servi par notre moteur écrit de zéro (burnoutIA/moteurs, lfm3/, installLfm3). Décodage
     // +24 à +44 % sur llama.cpp : R9700 ~395 tok/s (279), 3090 514 (366). Validé contre llama.cpp :

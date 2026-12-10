@@ -9,7 +9,7 @@ import { assess, OBJECTIVE } from './planner.mjs';
 import { RADIANCE_ASSETS, RADIANCE_IMAGE, engineEnv, installLlama, listDevices } from './runtimes.mjs';
 import { SANDBOX_INSTALL, sandboxReady, sandboxed } from './sandbox.mjs';
 import { getState, update } from './state.mjs';
-import { HEADROOM_MIN_MIB } from './tuner.mjs';
+import { HEADROOM_MIN_MIB, headroomMinFor } from './tuner.mjs';
 
 // Lancer un modèle : recette du moteur, réglage de départ, chargement avec la marge VRAM.
 export const runtimeKind = (model, tuning) => (tuning?.fork ?? (model.engine === 'prism' ? 'prism' : 'llama'));
@@ -170,6 +170,13 @@ function challengeRecipe(model, runtime) {
     health: `${endpoint}/v1/models`,
   };
 }
+// Une variante d'un modèle réglé par son moteur (catalog.mjs, selfTuned) : kv et layers ne servent
+// qu'au repli de loadWithHeadroom, qui ne raccourcit alors que le contexte.
+export function selfArmTuning(model, arm, context) {
+  // Le backend de la compilation (buildEngine : cuda + version majeure de nvcc).
+  const nvcc = Number.parseInt(getState().hardware?.buildTools?.nvcc, 10);
+  return { context, fork: model.engineOnly, ...(nvcc ? { backend: `cuda${nvcc}` } : {}), selfArm: arm, selfArmLabel: model.selfTuned.arms[arm].label, kv: 'sjkvarn4', layers: 'all' };
+}
 export function startingTuning(model, hardware) {
   if (model.engine === 'hyperqwen') return HYPERQWEN_ARMS.mtp;
   if (model.engine === 'radiance') return RADIANCE_TUNING;
@@ -178,6 +185,7 @@ export function startingTuning(model, hardware) {
   if (model.engine === 'strata-inkling') return STRATA_INKLING_ARMS.plain;
   if (model.engine === 'radiance-native') return Object.values(radianceArmsOf(model))[0];
   if (model.engine === 'gemma-challenge') return GEMMA_CHALLENGE_TUNING[model.challengeStack];
+  if (model.selfTuned) return selfArmTuning(model, Object.keys(model.selfTuned.arms)[0], assess(model, hardware).context);
   const verdict = assess(model, hardware);
   const tuning = defaultTuning(model, verdict.context, hardware, verdict.kv === 'int8' ? 'q8_0' : verdict.kv);
   // Partagé avec la RAM : --fit remplit la carte jusqu'à sa cible ; on la met au-dessus de la marge
@@ -390,6 +398,8 @@ export const freeVram = async () => (['nvidia', 'amd'].includes(getState().hardw
 // avec le processeur (--fit) : plus lent, mais le modèle tourne.
 function smaller(tuning) {
   if (tuning.context - 16384 >= OBJECTIVE.minContext) return { ...tuning, context: tuning.context - 16384 };
+  // Réglé par son moteur : seul le contexte peut céder (le KV et le placement sont les siens).
+  if (tuning.selfArm) return { ...tuning, context: Math.max(OBJECTIVE.floorContext, tuning.context - 16384), layers: tuning.context - 16384 <= OBJECTIVE.floorContext ? 'auto' : 'all' };
   if (tuning.kv !== 'q4_0') return { ...tuning, kv: 'q4_0', kvV: undefined };
   if (tuning.context > OBJECTIVE.floorContext) return { ...tuning, context: Math.max(OBJECTIVE.floorContext, tuning.context - 16384) };
   return { ...tuning, ...sharedLayers };
@@ -467,8 +477,8 @@ export async function loadWithHeadroom(model, tuning, { alone = true, freeMore =
     }
     let headroomMiB = await freeVram();
     // À côté d'autres modèles : un modèle inactif part avant que le contexte ne cède.
-    while (freeMore && headroomMiB !== null && headroomMiB < HEADROOM_MIN_MIB && await freeMore()) headroomMiB = await freeVram();
-    if (headroomMiB === null || headroomMiB >= HEADROOM_MIN_MIB || exhausted(current) || ownLauncher(model)) {
+    while (freeMore && headroomMiB !== null && headroomMiB < headroomMinFor(model) && await freeMore()) headroomMiB = await freeVram();
+    if (headroomMiB === null || headroomMiB >= headroomMinFor(model) || exhausted(current) || ownLauncher(model)) {
       return { active, tuning: current, headroomMiB };
     }
     current = smaller(current);

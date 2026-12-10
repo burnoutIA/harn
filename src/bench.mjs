@@ -15,7 +15,7 @@ import { installLlama } from './runtimes.mjs';
 import { iqScores } from './scores.mjs';
 import { settleGpuChange } from './gpu-profiles.mjs';
 import { getState, update } from './state.mjs';
-import { HEADROOM_MIN_MIB, NOISE, USAGE_WEIGHTS, isBetter, measure } from './tuner.mjs';
+import { HEADROOM_MIN_MIB, NOISE, headroomMinFor, USAGE_WEIGHTS, isBetter, measure } from './tuner.mjs';
 
 // Le banc : une variable à la fois, le plus rapide gagne.
 const sameTuning = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -159,7 +159,7 @@ async function tuneModelInner(modelId, { startFrom = null, engine = null, onProg
       const fresh = ngram ? async () => { say('relance (mémoire n-gramme)'); await startEngine(recipeFor(model, tuning)); } : null;
       const result = await measure(getState().active.endpoint, modelId, { workloads, weights, runs: 2, fresh, sampling: model.sampling, onProgress: say });
       const entry = { id: `arm${index}`, stage, label, tuning, headroomMiB: loadedHeadroom, ...result };
-      entry.ok = ownLauncher(model) || loadedHeadroom === null || loadedHeadroom >= HEADROOM_MIN_MIB;
+      entry.ok = ownLauncher(model) || loadedHeadroom === null || loadedHeadroom >= headroomMinFor(model);
       results.push(entry);
       return entry;
     } catch (error) {
@@ -239,6 +239,17 @@ async function tuneModelInner(modelId, { startFrom = null, engine = null, onProg
   if (model.engine === 'hyperqwen') {
     let best = await trial('Réglages HyperQwen', initial.tuning);
     for (const arm of Object.values(HYPERQWEN_ARMS).filter((a) => a.spec !== initial.tuning.spec)) best = better(await trial('HyperQwen', arm), best);
+    if (best.error) throw new Error(best.error);
+    return finish(model, results, best);
+  }
+
+  // Réglé par son moteur (fichiers ATX sous llamAmpere) : chacune de ses variantes au contexte retenu au
+  // chargement, la meilleure gardée.
+  if (model.selfTuned) {
+    let best = await trial('Réglages du moteur', initial.tuning);
+    for (const arm of Object.keys(model.selfTuned.arms).filter((a) => a !== initial.tuning.selfArm)) {
+      best = better(await trial('Variante', { ...initial.tuning, selfArm: arm, selfArmLabel: model.selfTuned.arms[arm].label }), best);
+    }
     if (best.error) throw new Error(best.error);
     return finish(model, results, best);
   }

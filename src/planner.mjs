@@ -188,6 +188,16 @@ export function assess(model, hardware) {
     if (reasons.length) return { fit: 'no', reasons };
     return finalize({ fit: 'full', reasons, context: 131072, kv: 'fp8', tps: model.evidence.tps128k });
   }
+  // Les fichiers ATX que seul llamAmpere charge : une RTX 30 sous Linux, et de quoi le compiler.
+  if (model.selfTuned && model.engineOnly === 'llamampere') {
+    if (hardware.os?.platform && hardware.os.platform !== 'linux') return { fit: 'no', reasons: ['llamAmpere n’est compilé par Harn que sous Linux'] };
+    if (gpu?.vendor !== 'nvidia' || gpu.computeCapability !== 8.6) reasons.push('llamAmpere demande une RTX série 30 (3060 à 3090 Ti)');
+    else if (hardware.buildTools && !(hardware.buildTools.nvcc && hardware.buildTools.hostCompiler && hardware.buildTools.cmake)) reasons.push('Harn compile llamAmpere : il faut le toolkit CUDA (nvcc), un g++ qu’il accepte et cmake');
+    if (hardware.vramGiB < model.needs.vramGiB) reasons.push(`il faut ${model.needs.vramGiB} Go de mémoire graphique (${hardware.vramGiB} ici)`);
+    if (hardware.ramGiB < model.needs.ramGiB) reasons.push(`il faut ${model.needs.ramGiB} Go de RAM (${Math.round(hardware.ramGiB)} ici)`);
+    if (reasons.length) return { fit: 'no', reasons };
+    return finalize({ fit: 'full', reasons, context: contextFor(model, hardware.vramGiB), kv: 'sjkvarn4', tps: model.evidence.tps100k ?? model.evidence.tps4k });
+  }
   if (['ink2', 'lfm3', 'strata-inkling', 'radiance-native'].includes(model.engine)) {
     // Le moteur sur mesure d'Inkling, sous Linux : ses sources CUDA d'origine, compilées par nvcc sur
     // une RTX série 30 ou plus récente (mesuré sur une 3090), ou son portage HIP pour RDNA4
@@ -344,16 +354,17 @@ export function makePlan(hardware, scores = {}, profiles = {}) {
   const targetWhy = target && both.includes(target) ? explainTarget(target, both, verdict, q, profiles) : null;
 
   // Le premier modèle : la cible si elle s'installe vite (pas Strata, 70 Go, ni HyperQwen, 40 Go
-  // et un vLLM) ; sinon le meilleur modèle llama.cpp qui tient sur la carte, pour avoir une IA qui
-  // marche pendant le reste.
+  // et un vLLM, ni un fichier ATX qui attend la compilation de llamAmpere) ; sinon le meilleur modèle
+  // llama.cpp qui tient sur la carte, pour avoir une IA qui marche pendant le reste.
+  const slowInstall = (m) => ownLauncher(m) || Boolean(m.selfTuned);
   const quick = usable
-    .filter((m) => !ownLauncher(m) && verdict(m.id).fit === 'full')
+    .filter((m) => !slowInstall(m) && verdict(m.id).fit === 'full')
     .sort((a, b) => {
       const score = (m) => (verdict(m.id).meetsContext && verdict(m.id).meetsSpeed ? 2 : 0) + (verdict(m.id).meetsContext ? 1 : 0);
       return score(b) - score(a) || q(b) - q(a);
     });
   const fallback = usable.filter((m) => m.engine === 'prism');
-  const first = target && !ownLauncher(target) ? target : quick[0] ?? fallback[0] ?? null;
+  const first = target && !slowInstall(target) ? target : quick[0] ?? fallback[0] ?? null;
   const upgrade = target && target.id !== first?.id ? target : null;
 
   for (const entry of verdicts) {

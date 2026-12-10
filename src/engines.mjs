@@ -44,7 +44,7 @@ const BUILTIN = {
   // de référence : code +15-20 %, ~3 Gio de VRAM en moins avec son KV tq5_0/turbo4.
   llamampere: {
     id: 'llamampere', label: 'llamAmpere', repo: 'JakeATX/llamAmpere', source: 'build',
-    ref: '83aa38c18e5c73f2eaff5ca7aacf9b9eab882318', version: 'v0.5', cudaArch: '86',
+    ref: '3cd81237d9b6f762f9639137d80589cd244ad566', version: 'v0.8.2.2', cudaArch: '86',
     eligible: llamAmpereEligible,
     // Par défaut il garde la moitié de la RAM et 16 Gio de disque pour son cache de prompts :
     // aligné sur l'officiel (8 Gio de RAM, rien sur le disque).

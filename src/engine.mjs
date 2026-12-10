@@ -67,6 +67,7 @@ export function describe(tuning) {
   if (tuning.lfm3Arm) return tuning.lfm3Arm;
   if (tuning.strataInklingArm) return tuning.strataInklingArm;
   if (tuning.radianceNativeArm) return tuning.radianceNativeArm;
+  if (tuning.selfArm) return `${Math.round(tuning.context / 1024)}k · ${tuning.selfArmLabel ?? tuning.selfArm} · ${engineSheet(tuning.fork)?.label ?? tuning.fork}`;
   const parts = [`${Math.round(tuning.context / 1024)}k`, `KV ${tuning.kv}${tuning.kvV ? `/${tuning.kvV}` : ''}`];
   if (tuning.spec?.type === 'mtp') parts.push(tuning.spec.n === 'auto' ? 'MTP auto' : `MTP${tuning.spec.n}${tuning.spec.pMin ? ` p${tuning.spec.pMin}` : ''}`);
   if (tuning.spec?.type === 'mtp' && tuning.spec.ngram) parts.push('n-gramme');
@@ -86,6 +87,7 @@ export function describe(tuning) {
 export const layersOf = (tuning) => tuning.layers ?? 'all';
 
 export function llamaArgs(model, files, tuning, hardware) {
+  if (model.selfTuned) return selfTunedArgs(model, files, tuning);
   const gpu = tuning.backend !== 'cpu';
   const threads = Math.max(4, hardware.cpu.physical ?? 4);
   const args = [
@@ -167,6 +169,31 @@ export function llamaArgs(model, files, tuning, hardware) {
   args.push('--temp', String(sampling.temperature), '--top-p', String(sampling.top_p), '--top-k', String(sampling.top_k), '--min-p', String(sampling.min_p));
   if (sampling.repeat_penalty) args.push('--repeat-penalty', String(sampling.repeat_penalty));
   if (sampling.presence_penalty) args.push('--presence-penalty', String(sampling.presence_penalty));
+  return args;
+}
+
+// Un modèle que son moteur règle lui-même (fichiers ATX sous llamAmpere) : sa table par architecture
+// choisit le KV, le brouillon posé à côté du modèle, les lots et le placement, mesurés pour ces fichiers.
+// Harn ne donne que le modèle, le contexte, la vision, la table n-gram (--ple) et la variante du banc ;
+// l'auteur demande de ne passer ni -b ni -ub.
+function selfTunedArgs(model, files, tuning) {
+  const args = [
+    '-m', files.model,
+    '--host', '127.0.0.1', '--port', String(PORTS.engine),
+    '--alias', model.id,
+    '--api-key-file', ENGINE_KEY_FILE,
+    '--jinja', '--metrics', '--slots', '--no-webui',
+    '-c', String(tuning.context), '--parallel', '1', '-fa', 'on',
+  ];
+  if (tuning.fork) args.push(...(engineSheet(tuning.fork)?.args ?? []));
+  for (const ple of files.ple ?? []) args.push('--ple', ple);
+  const arm = model.selfTuned.arms[tuning.selfArm] ?? {};
+  args.push(...(arm.args ?? []));
+  // Un brouillon que le moteur ne trouverait pas seul (nom différent de celui de sa table) : donné par -md.
+  if (arm.draft && files.draft?.length) args.push('-md', files.draft[0]);
+  if (files.mmproj) args.push('--mmproj', files.mmproj);
+  const sampling = model.sampling;
+  args.push('--temp', String(sampling.temperature), '--top-p', String(sampling.top_p), '--top-k', String(sampling.top_k), '--min-p', String(sampling.min_p));
   return args;
 }
 
@@ -473,5 +500,8 @@ export function modelFiles(modelId) {
     lora: model.lora ? where(model.lora.name) : null,
     dflash: model.dflash ? path.join(dir, model.dflash.name) : null,
     dspark: model.dspark ? where(model.dspark.name) : null,
+    // Les fichiers annexes du modèle passés par --ple (la table n-gram de Qwen4 sous llamAmpere).
+    ple: model.files.filter((file) => file.ple).map((file) => where(file.name)),
+    draft: model.files.filter((file) => file.draft).map((file) => where(file.name)),
   };
 }

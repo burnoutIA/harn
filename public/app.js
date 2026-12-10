@@ -51,7 +51,7 @@ const helperFor = (failedId) => Object.entries(state.profiles ?? {})
   .filter(([id, p]) => id !== failedId && state.models[id]?.installedAt && p.iq?.version === IQ_VERSION && p.iq.categories.outils.ratio >= 0.4)
   .sort(([a], [b]) => ratingOf(b) - ratingOf(a))[0]?.[0] ?? null;
 // Même version que src/iq-test.mjs : les résultats d'un ancien banc sont à refaire.
-const IQ_VERSION = 4; // = IQ_VERSION de src/iq-test.mjs (vérifié par tests/iq-test.test.mjs)
+const IQ_VERSION = 5; // = IQ_VERSION de src/iq-test.mjs (vérifié par tests/iq-test.test.mjs)
 const iqResult = (id) => (state.profiles[id]?.iq?.version === IQ_VERSION ? state.profiles[id].iq : null);
 // Les cinq domaines du banc d'intelligence : [clé, nom, poids dans la note].
 const CATS = [['outils', 'Outils', 35], ['code', 'Code', 25], ['raisonnement', 'Raisonnement', 20], ['contexte', 'Long contexte', 10], ['honnetete', 'Honnêteté', 10]];

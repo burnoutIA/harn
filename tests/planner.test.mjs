@@ -19,9 +19,11 @@ test('moins de 8 Go de VRAM : Bonsai', () => {
 test('sous Linux : Strata proposé comme sous Windows', () => {
   const linux = makePlan({ ...machine(24, 128), os: { platform: 'linux' } });
   const windows = makePlan({ ...machine(24, 128), os: { platform: 'win32' } });
-  // Sous Linux, Strata pour Inkling (compilé ici) passe en plus : le SQ-20 y devance le Flash-Next.
+  // Sous Linux, les moteurs compilés ici passent en plus : sur une RTX 30, Qwen4 ATX sous llamAmpere
+  // devance le Flash-Next.
   assert.equal(windows.upgradeModel, 'swift15-flashnext-iq2xs-strata');
-  assert.equal(linux.upgradeModel, 'inkling-2-mini-sq-20');
+  assert.equal(linux.upgradeModel, 'qwen4-35b-a3b-atx-llamampere');
+  assert.equal(windows.verdicts.find((v) => v.id === 'qwen4-35b-a3b-atx-llamampere').fit, 'no');
   assert.equal(windows.verdicts.find((v) => v.id === 'inkling-2-mini-sq-20').fit, 'no');
   assert.ok(linux.verdicts.some((v) => /strata/.test(v.id) && v.fit !== 'no'));
 });
@@ -107,9 +109,10 @@ test('petite carte + beaucoup de RAM : Flash-Next via Strata visé', () => {
 test('24 Go : IQ3_S d’abord, Flash-Next Strata proposé si la RAM suit', () => {
   const plan = makePlan(machine(24, 128));
   assert.equal(plan.firstModel, 'swift15-q27-iq3s-mtp');
-  // Sans mesure, la note globale estimée met à égalité l'IQ2_XS (bien plus rapide) et Inkling SQ-20
-  // sous Strata (plus juste) : l'intelligence départage. Entre Flash-Next, l'IQ2_XS passe devant.
-  assert.equal(plan.upgradeModel, 'inkling-2-mini-sq-20');
+  // Sans mesure, Qwen4 ATX sous llamAmpere (RTX 30, compilé ici) mène la note globale estimée ; comme
+  // Strata, il attend une compilation et ~43 Go : proposé ensuite, pas installé d'abord.
+  // Entre Flash-Next, l'IQ2_XS passe devant.
+  assert.equal(plan.upgradeModel, 'qwen4-35b-a3b-atx-llamampere');
   const flash = (p) => p.verdicts.filter((v) => /swift15-flashnext/.test(v.id) && v.fit !== 'no').sort((a, b) => b.rating - a.rating)[0]?.id;
   assert.equal(flash(plan), 'swift15-flashnext-iq2xs-strata');
   // 32 Go suffisent sur une 3090 (mode faible RAM de Strata : la carte garde 19 Go d'experts) ;
@@ -223,9 +226,10 @@ test('deux modèles au même nom : on affiche ce qui les distingue', async () =>
 test('« Meilleur choix ici » suit la note globale mesurée, pas l’intelligence seule', () => {
   const profile = (score, tps, context) => ({ iq: { version: 3, score }, bench: { winner: { tps } }, tuning: { context } });
   // Même intelligence mesurée : le plus gros (125B) passe devant le plus rapide (27B).
-  // (Inkling SQ-20 mesuré plus bas, pour que seuls les deux comparés restent en tête.)
-  const profiles = { 'swift15-flashnext-iq3xxs-strata': profile(100, 90, 131072), 'swift15-q27-iq2xs-mtp': profile(100, 190, 153600), 'inkling-2-mini-sq-20': profile(80, 84, 131072) };
-  const scores = { 'swift15-flashnext-iq3xxs-strata': 100, 'swift15-q27-iq2xs-mtp': 100, 'inkling-2-mini-sq-20': 80 };
+  // (Inkling SQ-20 et les fiches ATX mesurés plus bas, pour que seuls les deux comparés restent en tête.)
+  const low = ['inkling-2-mini-sq-20', 'inkling-2-mini-atx-llamampere', 'swift-inkling-2-mini-atx-llamampere', 'qwen4-35b-a3b-atx-llamampere'];
+  const profiles = { 'swift15-flashnext-iq3xxs-strata': profile(100, 90, 131072), 'swift15-q27-iq2xs-mtp': profile(100, 190, 153600), ...Object.fromEntries(low.map((id) => [id, profile(80, 84, 131072)])) };
+  const scores = { 'swift15-flashnext-iq3xxs-strata': 100, 'swift15-q27-iq2xs-mtp': 100, ...Object.fromEntries(low.map((id) => [id, 80])) };
   assert.equal(makePlan(machine(24, 128), scores, profiles).targetModel, 'swift15-flashnext-iq3xxs-strata');
 });
 
@@ -239,6 +243,21 @@ test('toutes les couches sur la carte, --fit seulement pour un modèle partagé'
   assert.equal(full[full.indexOf('--fit') + 1], 'off');
   const shared = llamaArgs(model, files, { ...defaultTuning(model, 131072, hw), layers: 'auto', fitTargetMiB: 1792 }, hw);
   assert.equal(shared[shared.indexOf('-ngl') + 1], 'auto');
+});
+
+test('fichiers ATX sous llamAmpere : le moteur règle KV, brouillon et lots ; Harn passe --ple et la vision', async () => {
+  const { llamaArgs } = await import('../src/engine.mjs');
+  const { selfArmTuning } = await import('../src/loading.mjs');
+  const model = modelById('qwen4-35b-a3b-atx-llamampere');
+  const hw = { ...machine(24, 32), os: { platform: 'linux' } };
+  const files = { model: 'm.gguf', mmproj: 'v.gguf', ple: ['ple.gguf'] };
+  const auto = llamaArgs(model, files, selfArmTuning(model, 'auto', 153600), hw);
+  for (const flag of ['-b', '-ub', '--cache-type-k', '--spec-type', '-ngl']) assert.ok(!auto.includes(flag), flag);
+  assert.equal(auto[auto.indexOf('--ple') + 1], 'ple.gguf');
+  assert.equal(auto[auto.indexOf('--mmproj') + 1], 'v.gguf');
+  assert.equal(auto[auto.indexOf('-c') + 1], '153600');
+  const mtp = llamaArgs(model, files, selfArmTuning(model, 'mtp', 153600), hw);
+  assert.equal(mtp[mtp.indexOf('--spec-type') + 1], 'draft-mtp-adaptive');
 });
 
 test('migration v2 : `layers` déduit des anciens réglages, état plus récent laissé tel quel', async () => {

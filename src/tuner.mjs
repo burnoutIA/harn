@@ -15,6 +15,10 @@ import { sampleGpu } from './hardware.mjs';
 // - l'état P relevé pendant la génération : en P3 la mesure est fausse.
 
 export const HEADROOM_MIN_MIB = 1536;
+// Un modèle que son moteur règle (fichiers ATX sous llamAmpere) remplit la carte par conception, son KV
+// presque rien : Qwen4 ATX sur une 3090 laisse 1 316 Mio libres à 150k et 1 581 à 54k. Exiger 1,5 Gio
+// coupait le contexte de deux tiers pour ~260 Mio ; 1 Gio suffit au bureau.
+export const headroomMinFor = (model) => (model?.selfTuned ? 1024 : HEADROOM_MIN_MIB);
 
 function codeBlocks(count) {
   const blocks = [];
