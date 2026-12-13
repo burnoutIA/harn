@@ -9,7 +9,7 @@ import { reapOrphans, stopEngine } from './engine.mjs';
 import { comboChoices, comboRequest, resetComboState, stopCombo, watchCombo } from './combo.mjs';
 import { comboPresets, resolveCombo } from './combo-presets.mjs';
 import { comboMember, comboVoice } from './combo-state.mjs';
-import { handleV1, handleV1Upgrade, setActivator, setCombos, setImages, setVoice } from './gateway.mjs';
+import { handleV1, handleV1Upgrade, setActivator, setCombos, setImages, setMusic, setVoice } from './gateway.mjs';
 import { addViewer, getLive, live, loadRecent } from './metrics.mjs';
 import { updateSharing } from './placement.mjs';
 import { DIRS, PORTS } from './paths.mjs';
@@ -31,6 +31,7 @@ import { watchIdle } from './idle.mjs';
 import { addImageModel, checkImageHub, dismissImageSuggestion, imageIdOf, inspectImageRepo, loadImageModels, watchImageHub } from './image-hub.mjs';
 import { deleteImageModel, generateImage, imageModelById, imagesReport, installImageModel, loraTargets } from './images.mjs';
 import { listLoras, loraDirOf } from './loras.mjs';
+import { deleteMusicModel, generateMusic, installMusicModel, listMusic, musicFile, musicReport, resetMusicState, selectMusicModel, setOutputDir, startMusic, stopMusic } from './music.mjs';
 import { addVoiceModel, addVoiceSample, deleteVoiceModel, deleteVoiceSample, inspectVoiceModel, installVoiceModel, openStream, reapVoiceContainer, resetVoiceState, selectVoice, speak, startVoice, stopVoice, voiceOffer, voiceReport } from './voice.mjs';
 import { agentForImages, agentForVoice, claimCard, remoteModels, createAgent, deleteAgent, deleteAgentLora, launchAgent, listAgents, openOverview, startAgents, stopAgent, updateAgent } from './agents.mjs';
 import { approvalOf, decideApproval, requestApproval } from './approvals.mjs';
@@ -226,6 +227,15 @@ async function api(req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/access') return json(res, 200, accessReport(await listKeys()));
   if (req.method === 'GET' && url.pathname === '/api/agents') return json(res, 200, { agents: await listAgents(), remoteModels: remoteModels() });
   if (req.method === 'GET' && url.pathname === '/api/voice') return json(res, 200, voiceReport());
+  if (req.method === 'GET' && url.pathname === '/api/music') return json(res, 200, musicReport());
+  if (req.method === 'GET' && url.pathname === '/api/music/list') return json(res, 200, await listMusic({ limit: 50 }));
+  if (req.method === 'GET' && parts[1] === 'music' && parts[2] === 'file' && parts[3]) {
+    try {
+      const found = await musicFile(decodeURIComponent(parts[3]));
+      res.writeHead(200, { 'content-type': found.mime, 'content-length': found.bytes.length });
+      return res.end(found.bytes);
+    } catch (error) { return json(res, error.status ?? 500, { error: error.message }); }
+  }
   if (req.method === 'GET' && url.pathname === '/api/combo') {
     try { return json(res, 200, { ...await comboRequest('status', { machine: url.searchParams.get('machine') }), ...(url.searchParams.get('machine') ? {} : { choices: comboChoices() }) }); } catch (error) { return json(res, error.status ?? 500, { error: error.message }); }
   }
@@ -333,6 +343,29 @@ async function api(req, res, url) {
     if (!fromOurPage(req)) return json(res, 403, { error: 'À faire depuis la fenêtre de Harn' });
     const body = await new Response(req).json().catch(() => ({}));
     try { return json(res, 200, await comboRequest(parts[2], body)); } catch (error) { return json(res, error.status ?? 500, { error: error.message, ...(error.plan ? { plan: error.plan } : {}) }); }
+  }
+
+  // La musique : modèles, dossier des morceaux, essais, depuis la fenêtre seulement.
+  if (parts[1] === 'music') {
+    if (!fromOurPage(req)) return json(res, 403, { error: 'À faire depuis la fenêtre de Harn' });
+    const body = await new Response(req).json().catch(() => ({}));
+    try {
+      if (parts[2] === 'models' && parts[3]) {
+        if (parts[4] === 'install') {
+          if (!musicReport().canInstall) return json(res, 409, { error: 'La musique demande Linux et une carte Nvidia ou une Radeon' });
+          background(installMusicModel(parts[3])); return json(res, 202, { ok: true });
+        }
+        if (parts[4] === 'delete') { await deleteMusicModel(parts[3]); return json(res, 200, musicReport()); }
+        if (parts[4] === 'select') { selectMusicModel(parts[3]); return json(res, 200, musicReport()); }
+        if (parts[4] === 'start') { await startMusic({ model: parts[3] }); return json(res, 200, musicReport()); }
+      }
+      if (parts[2] === 'stop') { await stopMusic(); return json(res, 200, musicReport()); }
+      if (parts[2] === 'output') { await setOutputDir(body.dir); return json(res, 200, musicReport()); }
+      if (parts[2] === 'generate') { const { file: _file, ...made } = await generateMusic(body, { who: 'Harn' }); return json(res, 200, made); }
+    } catch (error) {
+      return json(res, error.status ?? 500, { error: error.message });
+    }
+    return json(res, 404, { error: 'inconnu' });
   }
 
   // La voix : modèles, voix clonées et choix des agents, depuis la fenêtre seulement.
@@ -663,6 +696,7 @@ async function main() {
   await internalKey();
   setActivator(activate, busyWith, gpuFree);
   setVoice({ speak, start: startVoice, offer: voiceOffer, stream: openStream });
+  setMusic({ generate: generateMusic, list: listMusic, file: musicFile });
   setCombos(comboRequest, { list: comboPresets, resolve: resolveCombo });
   // Les images des clients OpenAI (/v1/images/generations) : faites dans un dossier à part, renvoyées
   // en base64, puis effacées (le client les garde, Harn ne les accumule pas).
@@ -694,6 +728,7 @@ async function main() {
     await reapOrphans();
     await reapVoiceContainer();
     resetVoiceState();
+    resetMusicState();
     resetComboState();
     watchForUpdates();
     watchHub();
@@ -741,6 +776,7 @@ async function shutdown() {
   await stopEngine().catch(() => {});
   // La voix est détachée : sans cela, son conteneur (Radeon) survivrait à Harn.
   await stopVoice().catch(() => {});
+  await stopMusic({ restore: false }).catch(() => {});
   await save().catch(() => {});
   process.exit(0);
 }

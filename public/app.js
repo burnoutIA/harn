@@ -1150,6 +1150,84 @@ function renderVoiceModels() {
   paint('voice-sample-langs', report.languages.map(([code, label]) => `<option value="${code}" ${code === 'French' ? 'selected' : ''}>${esc(label)}</option>`).join(''));
 }
 
+// ── Musique ───────────────────────────────────────────────
+// Les modèles (ACE-Step), le dossier des morceaux, un formulaire d'essai et les derniers morceaux.
+// Le formulaire reste monté : seuls les modèles, l'état du serveur et la liste se redessinent.
+let musicCatalog = null;
+let musicCatalogKey = null;
+let musicList = null;
+let musicBusy = false;
+let musicSource = '';
+const musicKey = () => JSON.stringify([state.music ?? null, state.runtimes?.['ace-step']?.installedAt ?? null]);
+async function loadMusicCatalog() {
+  musicCatalogKey = musicKey();
+  const [report, list] = await Promise.all([
+    fetch('/api/music').then((r) => r.json()).catch(() => null),
+    fetch('/api/music/list').then((r) => r.json()).catch(() => null),
+  ]);
+  if (!report?.models) return;
+  musicCatalog = report;
+  if (Array.isArray(list)) musicList = list;
+  if (view === 'models') renderMusicModels();
+}
+const MUSIC_TASK_LABELS = { text2music: 'Morceau', lego: 'Piste', extract: 'Isolement', complete: 'Complément', repaint: 'Retouche', cover: 'Reprise' };
+const MUSIC_TRACK_LABELS = { vocals: 'voix', backing_vocals: 'chœurs', drums: 'batterie', bass: 'basse', guitar: 'guitare', keyboard: 'clavier', percussion: 'percussions', strings: 'cordes', synth: 'synthé', fx: 'effets', brass: 'cuivres', woodwinds: 'bois' };
+function musicModelCard(m, report) {
+  const working = report.running === m.id;
+  const status = working ? report.status : null;
+  const badges = [];
+  if (status === 'ready') badges.push('<span class="badge active">En marche</span>');
+  else if (status === 'starting') badges.push('<span class="badge active">Démarre…</span>');
+  else if (m.installed) badges.push('<span class="badge">Installé</span>');
+  if (m.installed && report.selected === m.id) badges.push('<span class="badge upgrade" title="Celui que prend une demande sans « model »">Par défaut</span>');
+  if (!m.measured) badges.push('<span class="badge warn" title="Mémoire estimée, pas mesurée">Pas mesuré</span>');
+  else if (!m.fits) badges.push('<span class="badge warn">Plus gros que votre carte</span>');
+  const action = m.installing ? `<p class="why">${esc(m.detail ?? 'Installation')}</p>`
+    : m.installed ? `${working && status === 'ready' ? '<button class="btn" data-action="music-stop">Arrêter</button>' : `<button class="btn primary" data-action="music-start" data-id="${esc(m.id)}" ${report.status === 'starting' ? 'disabled' : ''}>Démarrer</button>`}
+        ${report.selected === m.id ? '' : `<button class="btn ghost small" data-action="music-select" data-id="${esc(m.id)}">Par défaut</button>`}
+        <button class="btn ghost small" data-action="music-delete" data-id="${esc(m.id)}" title="Supprimer ses fichiers" ${working && status === 'starting' ? 'disabled' : ''}>${icon.trash} Supprimer</button>`
+    : report.canInstall ? `<button class="btn" data-action="music-install" data-id="${esc(m.id)}">${icon.bolt} ${m.error ? 'Réessayer' : 'Installer'}</button>`
+    : '';
+  return `<article class="card model ${status === 'ready' || status === 'starting' ? 'active' : ''} ${!m.installed && (!report.canInstall || !m.fits) ? 'off' : ''}">
+    ${badges.length ? `<div class="badges">${badges.join('')}</div>` : ''}
+    <div class="title-row"><div><h3>${esc(m.name)}</h3><div class="variant">ACE-Step 1.5</div><a class="repo" href="https://huggingface.co/${esc(m.repo)}" target="_blank" rel="noopener">${esc(m.repo)} ↗</a>${m.installed ? `<button class="model-id" data-action="copy-text" data-text="${esc(m.id)}" title="Le nom à mettre dans le champ « model » de /v1/audio/music · cliquer pour copier">${icon.copy}<span>${esc(m.id)}</span></button>` : ''}</div></div>
+    <p class="tagline">${esc(m.tagline)}</p>
+    <div class="facts">
+      <div title="Mémoire graphique prise en marche"><div class="k">Mémoire</div><div class="v ${m.fits ? '' : 'bad'} ${m.measured ? '' : 'est'}">~${fr(m.needMiB / 1024, 0)}<small>Go</small></div></div>
+      <div><div class="k">Téléchargement</div><div class="v">${fr(m.gigabytes, 0)}<small>Go</small></div></div>
+      <div title="Durée du dernier morceau généré"><div class="k">Dernier</div><div class="v">${m.lastSeconds ? `${fr(m.lastSeconds, 0)}<small>s</small>` : '—'}</div></div>
+    </div>
+    <p class="why">Licence ${esc(m.license)}</p>
+    ${m.error && !m.installing ? `<div class="install-error"><p>${esc(m.error)}</p></div>` : ''}
+    ${working && status === 'error' && report.error ? `<div class="install-error"><p>${esc(report.error)}</p></div>` : ''}
+    <div class="foot">${action}<span class="size">${gbFr(m.gigabytes)}</span></div>
+  </article>`;
+}
+function musicRows(list) {
+  if (!list?.length) return '<p class="hint">Aucun morceau pour l’instant.</p>';
+  return list.map((x) => {
+    const what = x.task === 'text2music' ? (x.request?.caption ?? '') : `${MUSIC_TASK_LABELS[x.task] ?? x.task}${x.request?.track ? ` ${MUSIC_TRACK_LABELS[x.request.track] ?? x.request.track}` : ''}${x.request?.src_name ? ` sur ${x.request.src_name}` : ''}${x.request?.caption ? ` · ${x.request.caption}` : ''}`;
+    const metas = [x.metas?.bpm ? `${x.metas.bpm} BPM` : null, x.metas?.key, x.metas?.duration ? `${fr(x.metas.duration, 0)} s` : null, x.seconds ? `fait en ${fr(x.seconds, 0)} s` : null].filter(Boolean).join(' · ');
+    return `<div class="image-model music-row"><div><h3>${esc(x.name)}</h3><p class="hint">${esc(what.length > 180 ? `${what.slice(0, 180)}…` : what)}</p><p class="hint">${esc(metas)}</p>
+      <audio controls preload="none" src="/api/music/file/${encodeURIComponent(x.name)}"></audio></div>
+      <div class="acts"><button class="btn ghost small" data-action="music-use-source" data-id="${esc(x.name)}" title="Poser une piste sur ce morceau, l’isoler ou le compléter">Partir de celui-ci</button></div></div>`;
+  }).join('');
+}
+function renderMusicModels() {
+  if (!musicCatalog || musicCatalogKey !== musicKey()) loadMusicCatalog();
+  if (!musicCatalog) return paint('music-models', '<p class="empty">Lecture…</p>');
+  const report = musicCatalog;
+  const installed = report.models.filter((m) => m.installed).length;
+  paint('music-count', installed ? String(installed) : '');
+  const failed = report.status === 'error' && report.error && !report.running ? `<p class="hint bad">${esc(report.error)}</p>` : '';
+  paint('music-models', `${failed}${report.canInstall ? '' : '<p class="hint">La musique demande Linux et une carte Nvidia ou une Radeon.</p>'}<div class="models">${report.models.map((m) => musicModelCard(m, report)).join('')}</div>`);
+  paint('music-output-current', `<p class="hint">Les morceaux vont dans <code>${esc(report.outputDir)}</code>, chacun avec un .json (la demande et ce que le modèle a choisi).</p>`);
+  const job = report.job ? `<p class="hint">${esc(report.job.who)} : ${esc(MUSIC_TASK_LABELS[report.job.task] ?? report.job.task)} en cours…</p>` : '';
+  paint('music-job', job);
+  paint('music-source', `<option value="">— aucun (nouveau morceau) —</option>${(musicList ?? []).map((x) => `<option value="${esc(x.name)}" ${x.name === musicSource ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}`);
+  paint('music-list', musicRows(musicList));
+}
+
 // ── Combo ─────────────────────────────────────────────────
 // Le combo d'ici et ceux des autres machines arrivent avec l'état ; les modèles qu'on peut
 // combiner viennent de /api/combo (relu quand les modèles installés changent, et chaque minute
@@ -1283,7 +1361,7 @@ function sortBar() {
   </div>`;
 }
 
-const MODEL_TABS = [['text', 'Texte'], ['images', 'Images'], ['voice', 'Voix'], ['combo', 'Combos']];
+const MODEL_TABS = [['text', 'Texte'], ['images', 'Images'], ['voice', 'Voix'], ['music', 'Musique'], ['combo', 'Combos']];
 let modelTab = (() => { try { return localStorage.getItem('harn.models-tab') ?? 'text'; } catch { return 'text'; } })();
 if (!MODEL_TABS.some(([key]) => key === modelTab)) modelTab = 'text';
 // Changer d'onglet ne redessine rien : les panneaux restent montés (et ce qui est tapé dans leurs formulaires).
@@ -1346,6 +1424,41 @@ function renderModels() {
         </form>
       </section>
 `)}
+    ${tabPanel('music', `      <p class="intro">Des morceaux avec ACE-Step : une chanson à partir d’une description (et de paroles), ou une piste d’un instrument posée sur un morceau existant. Les applications passent par <code>/v1/audio/music</code>. Le modèle de musique prend la carte le temps d’une séance (le modèle de texte est déchargé puis rechargé) et la rend après dix minutes sans rien générer.</p>
+      <div id="music-models"></div>
+      <section class="card image-add">
+        <div><h3>Dossier des morceaux</h3><p>Ils s’accumulent : un disque à part convient bien. Le dossier doit exister.</p></div>
+        <div id="music-output-current"></div>
+        <form class="add-form" data-form="music-output">
+          <input id="music-output" type="text" placeholder="/chemin/vers/le/dossier (vide : data/music)" autocomplete="off" spellcheck="false">
+          <button class="btn" type="submit">Enregistrer</button>
+        </form>
+      </section>
+      <section class="card image-add">
+        <div><h3>Essayer</h3><p>Sans morceau de départ : un nouveau morceau. Avec un morceau de départ : une piste d’un instrument posée dessus, l’isolement d’une piste, ou un complément.</p></div>
+        <form class="music-form" data-form="music-generate">
+          <label>Morceau de départ <select id="music-source"><option value="">— aucun (nouveau morceau) —</option></select></label>
+          <label>Tâche <select id="music-task">
+            <option value="text2music">Nouveau morceau</option>
+            <option value="lego">Ajouter une piste (un instrument, accordé au reste)</option>
+            <option value="extract">Isoler une piste</option>
+            <option value="complete">Compléter avec des instruments</option>
+          </select></label>
+          <label>Instrument <select id="music-track">${['bass', 'drums', 'synth', 'keyboard', 'guitar', 'percussion', 'strings', 'fx', 'brass', 'woodwinds', 'vocals', 'backing_vocals'].map((t) => `<option value="${t}">${({ vocals: 'voix', backing_vocals: 'chœurs', drums: 'batterie', bass: 'basse', guitar: 'guitare', keyboard: 'clavier', percussion: 'percussions', strings: 'cordes', synth: 'synthé', fx: 'effets', brass: 'cuivres', woodwinds: 'bois' })[t]}</option>`).join('')}</select></label>
+          <label class="wide">Description <input id="music-caption" type="text" maxlength="512" placeholder="electro house, distorted synth bass, compressed drums, disco strings, aggressive" autocomplete="off"></label>
+          <label class="wide">Paroles <textarea id="music-lyrics" rows="4" placeholder="[Verse]&#10;…&#10;[Chorus]&#10;…  (vide : le modèle décide ; cochez Instrumental pour aucune voix)"></textarea></label>
+          <label><input id="music-instrumental" type="checkbox"> Instrumental</label>
+          <label>Tempo <input id="music-bpm" type="number" min="30" max="300" placeholder="auto"></label>
+          <label>Durée (s) <input id="music-duration" type="number" min="10" max="600" value="60"></label>
+          <button class="btn primary" type="submit">Générer</button>
+        </form>
+        <div id="music-job"></div>
+      </section>
+      <section class="card image-add">
+        <div><h3>Derniers morceaux</h3></div>
+        <div id="music-list" class="image-list"></div>
+      </section>
+`)}
     ${tabPanel('combo', `      <p class="intro">Deux modèles gardés ensemble sur une même carte : un modèle de texte et la voix, ou deux modèles de texte. Harn calcule la place de chacun et le plus grand contexte qui tient, puis les charge. Tant que le combo tient, une demande qui obligerait à les décharger est refusée. Les modèles d’une autre machine reliée (« · pc2 ») font un combo sur sa carte à elle.</p>
       <div id="combo-current" class="image-list"></div>
       <div class="group-title"><h2>Combos prêts</h2></div>
@@ -1360,6 +1473,7 @@ function renderModels() {
   </div>`);
   renderImageModels();
   renderVoiceModels();
+  renderMusicModels();
   renderCombo();
   paint('gpu-banner', gpuBanner());
   paint('text-count', String(catalog.filter((m) => state.models[m.id]?.installedAt).length || ''));
@@ -1919,6 +2033,8 @@ function go(next) {
   window.scrollTo({ top: 0 });
 }
 
+// Le morceau de départ choisi à la main reste choisi quand la liste se redessine.
+app.addEventListener('change', (event) => { if (event.target.id === 'music-source') musicSource = event.target.value; });
 // La voix des agents : chaque liste enregistre aussitôt. Changer de modèle reprend sa première voix.
 app.addEventListener('change', async (event) => {
   const select = event.target.closest('[data-voice-select]');
@@ -2018,6 +2134,43 @@ app.addEventListener('submit', async (event) => {
     } catch (error) { voiceAdding = { url, error: error.message }; }
     voiceCatalogKey = null;
     renderVoiceModels();
+    return;
+  }
+  const musicOutputForm = event.target.closest('[data-form="music-output"]');
+  if (musicOutputForm) {
+    event.preventDefault();
+    try { musicCatalog = await post('/api/music/output', { dir: musicOutputForm.querySelector('#music-output').value }); musicList = null; musicCatalogKey = null; renderMusicModels(); toast('Dossier des morceaux enregistré'); } catch (error) { toast(error.message); }
+    return;
+  }
+  const musicForm = event.target.closest('[data-form="music-generate"]');
+  if (musicForm) {
+    event.preventDefault();
+    if (musicBusy) return;
+    const val = (sel) => musicForm.querySelector(sel).value;
+    const source = val('#music-source');
+    const task = source ? val('#music-task') : 'text2music';
+    if (source && task === 'text2music') return toast('Avec un morceau de départ, choisissez une tâche (ajouter, isoler, compléter)');
+    const body = { task, caption: val('#music-caption'), format: 'flac' };
+    if (task === 'text2music') {
+      Object.assign(body, { lyrics: val('#music-lyrics'), instrumental: musicForm.querySelector('#music-instrumental').checked });
+      if (val('#music-bpm')) body.bpm = Number(val('#music-bpm'));
+      if (val('#music-duration')) body.duration = Number(val('#music-duration'));
+    } else {
+      body.src_name = source;
+      if (task === 'complete') body.tracks = [val('#music-track')]; else body.track = val('#music-track');
+    }
+    const button = musicForm.querySelector('button[type="submit"]');
+    musicBusy = true;
+    button.disabled = true;
+    toast('Génération en cours (le premier morceau charge le modèle : une demi-minute de plus)');
+    try {
+      const made = await post('/api/music/generate', body);
+      musicSource = '';
+      musicList = null;
+      musicCatalogKey = null;
+      renderMusicModels();
+      toast(`${made.name} : fait en ${Math.round(made.seconds)} s`);
+    } catch (error) { toast(error.message); } finally { musicBusy = false; button.disabled = false; }
     return;
   }
   const sampleForm = event.target.closest('[data-form="voice-sample"]');
@@ -2124,6 +2277,22 @@ app.addEventListener('click', async (event) => {
       toast('LoRA supprimé');
     }
     if (action === 'image-hub-check') { await post('/api/images/hub/check'); toast('Recherche de modèles d’images sur Hugging Face'); }
+    if (action === 'music-install') { await post(`/api/music/models/${id}/install`); toast('Installation du modèle de musique lancée, en arrière-plan'); }
+    if (action === 'music-delete') {
+      if (!confirm('Supprimer ce modèle de musique et ses fichiers ? Les morceaux déjà faits restent.')) return;
+      musicCatalog = await post(`/api/music/models/${id}/delete`); renderMusicModels(); toast('Modèle de musique supprimé');
+    }
+    if (action === 'music-select') { musicCatalog = await post(`/api/music/models/${id}/select`); renderMusicModels(); toast('Modèle de musique par défaut enregistré'); }
+    if (action === 'music-start') { toast('Le modèle de musique démarre : une demi-minute à deux minutes'); musicCatalog = await post(`/api/music/models/${id}/start`); renderMusicModels(); toast('Musique en marche'); }
+    if (action === 'music-stop') { musicCatalog = await post('/api/music/stop'); renderMusicModels(); toast('Musique arrêtée'); }
+    if (action === 'music-use-source') {
+      musicSource = id;
+      regions.delete('music-source');
+      renderMusicModels();
+      const task = document.getElementById('music-task');
+      if (task && task.value === 'text2music') task.value = 'lego';
+      document.getElementById('music-source')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
     if (action === 'voice-install') { await post(`/api/voice/models/${id}/install`); toast('Installation du modèle de voix lancée, en arrière-plan'); }
     if (action === 'voice-delete') {
       if (!confirm('Supprimer ce modèle de voix et ses fichiers ?')) return;

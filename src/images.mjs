@@ -11,7 +11,7 @@ import { github } from './github.mjs';
 import { ARCH_NAMES, familyById, loraSources } from './image-families.mjs';
 import { addedImageModels, forgetImageModel, imageSuggestions } from './image-hub.mjs';
 import { listLoras, loraDirOf, lorasIn } from './loras.mjs';
-import { withGpu } from './gpu-queue.mjs';
+import { releaseGpu, withGpu } from './gpu-queue.mjs';
 import { sampleGpu } from './hardware.mjs';
 import { getLive } from './metrics.mjs';
 import { DIRS } from './paths.mjs';
@@ -359,6 +359,8 @@ export async function generateImage({ workspace, who = 'pi', model: wanted = nul
       const loaded = Object.entries(getState().engines ?? {}).filter(([, e]) => ['ready', 'loading'].includes(e.status)).map(([id]) => id);
       if (loaded.length) textToRestore = loaded;
       await stopEngine();
+      // Le serveur de musique (une séance de composition) rend aussi la carte.
+      await releaseGpu();
       // La voix (~8,5 Go) reste si le modèle d'images tient à côté (FLUX.2 klein sur une 3090) :
       // sinon elle rend sa place, et redémarre d'elle-même au prochain message vocal.
       const free = (await sampleGpu())?.freeMiB ?? 0;

@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import net from 'node:net';
 import { authorize, bearerToken, extractPathKey, fingerprint, recordUsage } from './api-keys.mjs';
 import { decideApproval } from './approvals.mjs';
@@ -26,6 +27,10 @@ export function setVoice(api) { voice = api; }
 // Les images, pour les clients OpenAI (POST /v1/images/generations) : branchées par main.mjs.
 let images = null;
 export function setImages(api) { images = api; }
+// La musique (music.mjs) : POST /v1/audio/music, et les morceaux déjà faits. Pas de format OpenAI
+// pour la musique : celui de Harn (docs/music-api.md).
+let music = null;
+export function setMusic(api) { music = api; }
 // Les combos (combo.mjs, comboRequest) : deux modèles gardés ensemble sur une carte.
 // list et resolve : les combos qu'on appelle par leur nom (combo-presets.mjs).
 let combos = null;
@@ -266,6 +271,20 @@ export async function handleV1(req, res, url, { lan = false } = {}) {
   if (req.method === 'GET' && url.pathname === '/v1/audio/voices') {
     return sendJson(res, 200, voice?.offer() ?? { installed: false, models: [], voices: [], status: null }, cors);
   }
+  // Les morceaux du dossier de la musique : la liste (avec ce que le modèle a choisi), puis chacun.
+  if (req.method === 'GET' && url.pathname.startsWith('/v1/audio/music')) {
+    if (!music) return sendJson(res, 503, { error: { message: 'Pas de musique dans ce Harn' } }, cors);
+    try {
+      if (url.pathname === '/v1/audio/music') return sendJson(res, 200, { data: await music.list({ limit: Math.min(200, Number(url.searchParams.get('limit')) || 30) }) }, cors);
+      const name = /^\/v1\/audio\/music\/files\/([^/]+)$/.exec(url.pathname)?.[1];
+      if (!name) return sendJson(res, 404, { error: { message: 'Introuvable : /v1/audio/music ou /v1/audio/music/files/<nom>' } }, cors);
+      const found = await music.file(decodeURIComponent(name));
+      res.writeHead(200, { ...cors, 'content-type': found.mime, 'content-length': found.bytes.length });
+      return res.end(found.bytes);
+    } catch (error) {
+      return sendJson(res, error.status ?? 500, { error: { message: error.message } }, cors);
+    }
+  }
   if (req.method === 'GET' && url.pathname.startsWith('/v1/models/')) {
     const found = modelsList().data.find((m) => m.id === decodeURIComponent(url.pathname.slice('/v1/models/'.length)));
     return found ? sendJson(res, 200, found, cors) : sendJson(res, 404, { error: { message: 'Modèle inconnu ou non installé', type: 'invalid_request_error' } }, cors);
@@ -324,6 +343,20 @@ export async function handleV1(req, res, url, { lan = false } = {}) {
         data.push({ b64_json: made.b64, revised_prompt: prompt });
       }
       return sendJson(res, 200, { created: Math.floor(Date.now() / 1000), data, model: made.model, size: `${made.width}x${made.height}`, seed: made.seed, seconds: made.seconds, warnings: made.warnings ?? [] }, cors);
+    } catch (error) {
+      return sendJson(res, error.status ?? 500, { error: { message: error.message } }, cors);
+    }
+  }
+
+  // La musique : un morceau, ou une piste posée sur un morceau existant. Le serveur de musique est
+  // démarré au besoin (la carte lui est prêtée) et reste chargé dix minutes pour la suite.
+  if (req.method === 'POST' && url.pathname === '/v1/audio/music') {
+    if (!music) return sendJson(res, 503, { error: { message: 'Pas de musique dans ce Harn' } }, cors);
+    try {
+      const made = await music.generate(body ?? {}, { who: decision.key?.label ?? 'api' });
+      const { file, ...record } = made;
+      const audio = body?.return_audio === false ? null : (await readFile(file)).toString('base64');
+      return sendJson(res, 200, { ...record, url: `/v1/audio/music/files/${encodeURIComponent(made.name)}`, ...(audio ? { audio_b64: audio } : {}) }, cors);
     } catch (error) {
       return sendJson(res, error.status ?? 500, { error: { message: error.message } }, cors);
     }

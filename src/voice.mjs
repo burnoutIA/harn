@@ -5,7 +5,7 @@ import path from 'node:path';
 import { activate } from './activation.mjs';
 import { comboMember, comboRefusal, comboVoice } from './combo-state.mjs';
 import { killTree, loadedModels, spareRuntime, stopEngine } from './engine.mjs';
-import { withGpu } from './gpu-queue.mjs';
+import { releaseGpu, withGpu } from './gpu-queue.mjs';
 import { sampleGpu } from './hardware.mjs';
 import { getLive } from './metrics.mjs';
 import { DIRS, PORTS } from './paths.mjs';
@@ -340,6 +340,8 @@ async function launch(id) {
         if (active?.status === 'ready' || active?.status === 'loading') textToRestore = active.modelId;
         await stopEngine();
       }
+      // Le serveur de musique, chargé entre deux morceaux, rend la carte s'il manque encore de place.
+      if (((await sampleGpu())?.freeMiB ?? Infinity) < needMiB) await releaseGpu();
       const after = await sampleGpu();
       if (after && after.freeMiB < needMiB) throw failure(409, `La carte graphique n’a pas la place pour ${model.name} (${Math.round(after.freeMiB / 1024)} Go libres, ~${Math.round(needMiB / 1024)} Go nécessaires)`);
     }

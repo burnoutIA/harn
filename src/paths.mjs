@@ -46,4 +46,6 @@ export const PORTS = {
   strataInkling: Number(process.env.HARN_STRATA_INKLING_PORT ?? 4757),
   // Radiance natif (StillDeadcode, C++/HIP), son serveur OpenAI.
   radianceNative: Number(process.env.HARN_RADIANCE_NATIVE_PORT ?? 4758),
+  // La musique (ACE-Step 1.5, music.mjs) : le serveur de Harn, src/assets/ace-step/serve.py.
+  music: Number(process.env.HARN_MUSIC_PORT ?? 4759),
 };

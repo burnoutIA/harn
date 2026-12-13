@@ -1,7 +1,7 @@
 import { modelById } from './catalog.mjs';
 import { comboText } from './combo-state.mjs';
 import { setModelQuality } from './custom-models.mjs';
-import { activationBlocker, withGpu } from './gpu-queue.mjs';
+import { activationBlocker, releaseGpu, withGpu } from './gpu-queue.mjs';
 import { runIqTest } from './iq-test.mjs';
 import { startingTuning } from './loading.mjs';
 import { placeAndLoad } from './placement.mjs';
@@ -30,6 +30,8 @@ export function activate(modelId) {
       const benched = saved?.backend || model.engine === 'strata' || (['hyperqwen', 'radiance', 'ink2', 'lfm3', 'strata-inkling', 'radiance-native'].includes(model.engine) && saved) ? saved : startingTuning(model, state.hardware);
       // Dans un combo (combo.mjs) : le réglage du banc au contexte du plan, une seule session.
       const tuning = comboText(modelId)?.tuning ?? benched;
+      // Le serveur de musique garde la carte entre deux morceaux : il la rend au modèle de texte.
+      await releaseGpu();
       // À côté des modèles déjà chargés s'il tient, sinon à la place des inactifs (placement.mjs).
       const loaded = await placeAndLoad(model, tuning ?? {});
       // Une réduction faite au chargement reste ponctuelle : seul le banc fixe les réglages.

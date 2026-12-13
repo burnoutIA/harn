@@ -27,12 +27,23 @@ export function withGpu(modelId, task) {
 export const activationBlocker = (modelId) => {
   if (!busy || busy === modelId) return null;
   if (isImageJob(busy)) return 'Harn génère une image : la carte graphique revient dans un instant';
+  if (isMusicJob(busy)) return 'Harn génère de la musique : la carte graphique revient dans un instant';
   if (isVoiceJob(busy)) return 'Harn démarre la voix : la carte graphique revient dans un instant';
   return `Harn mesure « ${modelById(busy)?.name ?? busy} » : attendez la fin du banc pour changer de modèle`;
 };
 // Une image en cours occupe la carte quelques secondes à quelques minutes : la passerelle attend
 // qu'elle soit rendue au lieu de refuser la requête.
 export const isImageJob = (id) => String(id ?? '').startsWith('image:');
+// Un morceau de musique en cours (music.mjs) : de vingt secondes à quelques minutes.
+export const isMusicJob = (id) => String(id ?? '').startsWith('music:');
+// Ce qui garde la carte entre deux usages sans la tenir dans la file (le serveur de musique,
+// chargé le temps d'une séance de composition) : rendu quand un autre en a besoin, un modèle de
+// texte qui se charge, une image, la voix qui démarre.
+const holders = new Map();
+export const holdGpu = (name, release) => { if (release) holders.set(name, release); else holders.delete(name); };
+export async function releaseGpu(except = null) {
+  for (const [name, release] of [...holders]) if (name !== except) await release().catch(() => {});
+}
 // Le démarrage de la voix (voice.mjs) fait de la place sur la carte : une minute au plus.
 export const isVoiceJob = (id) => String(id ?? '').startsWith('voice:');
 export const gpuFree = () => gpuQueue;

@@ -1382,3 +1382,62 @@ export async function downloadVoiceWeights({ repo, revision, dest, venv, image =
   await markReady(dest);
   return dest;
 }
+
+// ── La musique : ACE-Step 1.5, un moteur pour tous les modèles de musique (src/music.mjs) ──
+// Le dépôt à un commit figé, un venv Python 3.12 et le serveur de Harn (src/assets/ace-step/serve.py),
+// qui pilote ACE-Step par son API Python. PyTorch selon la carte, en un seul jeu cohérent : les
+// dépendances d'ACE-Step, prises seules, tirent le torch Cuda de PyPI par-dessus celui de ROCm.
+// Radeon : le seul trio publié pour ROCm 7.1 (torch 2.11, vision 0.26, audio 2.11), validé sur une
+// R9700 le 2026-12-13. Nvidia : celui que fixe le pyproject d'ACE-Step (Cuda 12.8).
+export const ACE_STEP = { repo: 'ace-step/ACE-Step-1.5', commit: 'ca1e85fe9430179831e6bc6be790c332190a3866' };
+export const MUSIC_ASSETS = fileURLToPath(new URL('./assets/ace-step/', import.meta.url));
+const ACE_STEP_TORCH = {
+  rocm: { index: 'https://download.pytorch.org/whl/rocm7.1', pins: ['torch==2.11.0+rocm7.1', 'torchvision==0.26.0+rocm7.1', 'torchaudio==2.11.0+rocm7.1'] },
+  cuda: { index: 'https://download.pytorch.org/whl/cu128', pins: ['torch==2.10.0+cu128', 'torchvision==0.25.0+cu128', 'torchaudio==2.10.0+cu128'] },
+};
+// Les dépendances d'ACE-Step (pyproject.toml), sans l'interface Gradio ni nano-vllm (Harn passe
+// par le LM PyTorch, le seul qui tourne aussi sous ROCm). torchcodec manque sous ROCm : ACE-Step
+// lit et écrit alors le son par soundfile.
+const ACE_STEP_PIP = ['transformers>=4.51.0,<4.58.0', 'diffusers>=0.37.0', 'matplotlib>=3.7.5', 'scipy>=1.10.1', 'soundfile>=0.13.1',
+  'loguru>=0.7.3', 'einops>=0.8.1', 'accelerate>=1.12.0', 'fastapi>=0.110.0', 'diskcache', 'numba>=0.63.1', 'vector-quantize-pytorch>=1.27.15',
+  'torchao>=0.16.0,<0.17.0', 'toml', 'peft>=0.18.0', 'lycoris-lora', 'lightning>=2.0.0', 'tensorboard>=2.20.0', 'xxhash', 'modelscope',
+  'typer-slim>=0.21.1', 'pytorch-wavelets>=1.3.0', 'pywavelets>=1.9.0', 'setuptools<72', 'huggingface_hub'];
+
+export async function installMusicEngine(vendor, onLog = () => {}) {
+  if (!LINUX) throw new Error('La musique n’est installée par Harn que sous Linux');
+  const torch = ACE_STEP_TORCH[vendor === 'amd' ? 'rocm' : 'cuda'];
+  const build = `${ACE_STEP.commit}@${vendor}`;
+  const known = getState().runtimes?.['ace-step'];
+  if (known?.build === build && await ready(known.venv) && await ready(known.repo)) return known;
+  const dir = path.join(DIRS.runtime, 'ace-step');
+  const repo = path.join(dir, `ACE-Step-1.5-${ACE_STEP.commit.slice(0, 12)}`);
+  const venv = path.join(dir, `venv-${vendor}`);
+  await mkdir(dir, { recursive: true });
+  const step = voiceStep(dir, onLog);
+  if (!(await ready(repo))) {
+    const archive = await download({
+      id: 'runtime:ace-step',
+      label: `ACE-Step 1.5 (${ACE_STEP.commit.slice(0, 7)})`,
+      url: `https://github.com/${ACE_STEP.repo}/archive/${ACE_STEP.commit}.tar.gz`,
+      dest: path.join(DIRS.downloads, `ace-step-${ACE_STEP.commit.slice(0, 7)}.tar.gz`),
+    });
+    const unpacked = path.join(dir, `ACE-Step-1.5-${ACE_STEP.commit}`);
+    for (const folder of [repo, unpacked]) await rm(folder, { recursive: true, force: true });
+    await extract(archive, dir);
+    await rename(unpacked, repo);
+    await markReady(repo);
+  }
+  if (!(await ready(venv))) {
+    await rm(venv, { recursive: true, force: true });
+    const uv = await uvCommand();
+    await step(uv, ['venv', '--python', '3.12', '--seed', venv]);
+    // Une seule résolution, torch épinglé à l'index de PyTorch : rien ne le remplace ensuite.
+    await step(uv, ['pip', 'install', '--python', path.join(venv, 'bin', 'python'), '--link-mode', 'copy',
+      '--index-url', torch.index, '--extra-index-url', 'https://pypi.org/simple', '--index-strategy', 'unsafe-best-match',
+      ...torch.pins, ...ACE_STEP_PIP]);
+    await markReady(venv);
+  }
+  const info = { kind: 'ace-step', dir, repo, venv, vendor, build, version: ACE_STEP.commit.slice(0, 7), installedAt: new Date().toISOString() };
+  update((s) => { s.runtimes['ace-step'] = info; });
+  return info;
+}
