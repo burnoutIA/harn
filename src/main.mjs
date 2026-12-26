@@ -5,8 +5,9 @@ import path from 'node:path';
 import { MODELS, displayName, modelById, totalBytes, variantOf } from './catalog.mjs';
 import { globalRating, paramsOf } from './rating.mjs';
 import { IQ_VERSION } from './iq-test.mjs';
+import { defaultEffort, effortChoices, effortOf } from './effort.mjs';
 import { reapOrphans, stopEngine } from './engine.mjs';
-import { comboChoices, comboRequest, resetComboState, stopCombo, watchCombo } from './combo.mjs';
+import { comboChoices, comboRequest, resetComboState, stopCombo } from './combo.mjs';
 import { comboPresets, resolveCombo } from './combo-presets.mjs';
 import { comboMember, comboVoice } from './combo-state.mjs';
 import { handleV1, handleV1Upgrade, setActivator, setCombos, setImages, setMusic, setVoice } from './gateway.mjs';
@@ -31,8 +32,9 @@ import { watchIdle } from './idle.mjs';
 import { addImageModel, checkImageHub, dismissImageSuggestion, imageIdOf, inspectImageRepo, loadImageModels, watchImageHub } from './image-hub.mjs';
 import { deleteImageModel, generateImage, imageModelById, imagesReport, installImageModel, loraTargets } from './images.mjs';
 import { listLoras, loraDirOf } from './loras.mjs';
-import { deleteMusicModel, generateMusic, installMusicModel, listMusic, musicFile, musicReport, resetMusicState, selectMusicModel, setOutputDir, startMusic, stopMusic } from './music.mjs';
-import { addVoiceModel, addVoiceSample, deleteVoiceModel, deleteVoiceSample, inspectVoiceModel, installVoiceModel, openStream, reapVoiceContainer, resetVoiceState, selectVoice, speak, startVoice, stopVoice, voiceOffer, voiceReport } from './voice.mjs';
+import { addRoot, listUnits, moveUnit, removeRoot, setDefaultRoot, storageRoots } from './storage.mjs';
+import { addMusicModel, deleteMusicModel, generateMusic, inspectMusicModel, installMusicModel, musicReport, resetMusicState, selectMusicModel, startMusic, stopMusic } from './music.mjs';
+import { addVoiceModel, addVoiceSample, deleteVoiceModel, deleteVoiceSample, inspectVoiceModel, installVoiceModel, voiceActivity, voiceModelById, openStream, reapVoiceContainer, resetVoiceState, selectVoice, speak, startVoice, stopVoice, voiceOffer, voiceReport } from './voice.mjs';
 import { agentForImages, agentForVoice, claimCard, remoteModels, createAgent, deleteAgent, deleteAgentLora, launchAgent, listAgents, openOverview, startAgents, stopAgent, updateAgent } from './agents.mjs';
 import { approvalOf, decideApproval, requestApproval } from './approvals.mjs';
 import { proposeCleanup } from './cleanup.mjs';
@@ -41,12 +43,14 @@ import { addPeer, decideRemote, peersReport, refreshPeers, removePeer, setPilotK
 import { applyUpdate, checkForUpdate, watchForUpdates } from './updater.mjs';
 import { checkHub, dismissHub, watchHub } from './watch.mjs';
 import { applyEngineUpdate, checkEngines, watchEngines } from './engine-updates.mjs';
+import { checkSupport, watchSupport } from './support-watch.mjs';
 
 const ORIGIN = `http://127.0.0.1:${PORTS.app}`;
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2' };
 
 // Le catalogue inclut les modèles ajoutés depuis Hugging Face : il se recalcule à chaque lecture.
-const catalog = () => MODELS.map((model) => ({ ...model, variant: variantOf(model), totalBytes: totalBytes(model), paramsB: paramsOf(model), rating: globalRating(model, getState().profiles?.[model.id]) }));
+const catalog = () => MODELS.map((model) => ({ ...model, variant: variantOf(model), totalBytes: totalBytes(model), paramsB: paramsOf(model), rating: globalRating(model, getState().profiles?.[model.id]),
+  effort: { choices: effortChoices(model), default: defaultEffort(model), value: effortOf(model) } }));
 
 function json(res, status, payload) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -227,15 +231,8 @@ async function api(req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/access') return json(res, 200, accessReport(await listKeys()));
   if (req.method === 'GET' && url.pathname === '/api/agents') return json(res, 200, { agents: await listAgents(), remoteModels: remoteModels() });
   if (req.method === 'GET' && url.pathname === '/api/voice') return json(res, 200, voiceReport());
+  if (req.method === 'GET' && url.pathname === '/api/storage') return json(res, 200, await storageReport());
   if (req.method === 'GET' && url.pathname === '/api/music') return json(res, 200, musicReport());
-  if (req.method === 'GET' && url.pathname === '/api/music/list') return json(res, 200, await listMusic({ limit: 50 }));
-  if (req.method === 'GET' && parts[1] === 'music' && parts[2] === 'file' && parts[3]) {
-    try {
-      const found = await musicFile(decodeURIComponent(parts[3]));
-      res.writeHead(200, { 'content-type': found.mime, 'content-length': found.bytes.length });
-      return res.end(found.bytes);
-    } catch (error) { return json(res, error.status ?? 500, { error: error.message }); }
-  }
   if (req.method === 'GET' && url.pathname === '/api/combo') {
     try { return json(res, 200, { ...await comboRequest('status', { machine: url.searchParams.get('machine') }), ...(url.searchParams.get('machine') ? {} : { choices: comboChoices() }) }); } catch (error) { return json(res, error.status ?? 500, { error: error.message }); }
   }
@@ -330,7 +327,7 @@ async function api(req, res, url) {
       if (!fromOurPage(req)) return json(res, 403, { error: 'À faire depuis la fenêtre de Harn' });
       if (parts[2] === 'hub' && parts[3] === 'check') { background(checkImageHub()); return json(res, 202, { ok: true }); }
       if (parts[2] === 'hub' && parts[3] === 'dismiss') { dismissImageSuggestion(String(body.repo ?? '')); return json(res, 200, { ok: true }); }
-      if (parts[2] && parts[3] === 'install') { background(installImageModel(parts[2])); return json(res, 202, { ok: true }); }
+      if (parts[2] && parts[3] === 'install') { background(installImageModel(parts[2], { storage: body.storage ?? null })); return json(res, 202, { ok: true }); }
       if (parts[2] && parts[3] === 'delete') { await deleteImageModel(parts[2]); return json(res, 200, imagesReport()); }
     } catch (error) {
       return json(res, error.status ?? 500, { error: error.message });
@@ -345,7 +342,26 @@ async function api(req, res, url) {
     try { return json(res, 200, await comboRequest(parts[2], body)); } catch (error) { return json(res, error.status ?? 500, { error: error.message, ...(error.plan ? { plan: error.plan } : {}) }); }
   }
 
-  // La musique : modèles, dossier des morceaux, essais, depuis la fenêtre seulement.
+  // Les emplacements des modèles : ajouter un disque, choisir celui par défaut, déplacer un modèle.
+  if (parts[1] === 'storage') {
+    if (!fromOurPage(req)) return json(res, 403, { error: 'À faire depuis la fenêtre de Harn' });
+    const body = await new Response(req).json().catch(() => ({}));
+    try {
+      if (parts[2] === 'roots' && parts[3] === 'add') { await addRoot(body.dir); return json(res, 200, await storageReport()); }
+      if (parts[2] === 'roots' && parts[3] === 'remove') { await removeRoot(body.dir); return json(res, 200, await storageReport()); }
+      if (parts[2] === 'default') { setDefaultRoot(body.dir ?? null); return json(res, 200, await storageReport()); }
+      if (parts[2] === 'move') {
+        const job = moveUnit(String(body.rel ?? ''), body.root ?? null, { busy: storageBusy });
+        job.then((r) => bus.emit('toast', `${storageLabels()[r.rel] ?? r.rel} : déplacé`), (error) => bus.emit('toast', `Déplacement de ${body.rel} : ${error.message}`));
+        return json(res, 202, { ok: true });
+      }
+    } catch (error) {
+      return json(res, error.status ?? 500, { error: error.message });
+    }
+    return json(res, 404, { error: 'inconnu' });
+  }
+
+  // La musique : ses modèles, depuis la fenêtre seulement (les morceaux, eux, vont aux applications).
   if (parts[1] === 'music') {
     if (!fromOurPage(req)) return json(res, 403, { error: 'À faire depuis la fenêtre de Harn' });
     const body = await new Response(req).json().catch(() => ({}));
@@ -353,15 +369,19 @@ async function api(req, res, url) {
       if (parts[2] === 'models' && parts[3]) {
         if (parts[4] === 'install') {
           if (!musicReport().canInstall) return json(res, 409, { error: 'La musique demande Linux et une carte Nvidia ou une Radeon' });
-          background(installMusicModel(parts[3])); return json(res, 202, { ok: true });
+          background(installMusicModel(parts[3], { storage: body.storage ?? null })); return json(res, 202, { ok: true });
         }
         if (parts[4] === 'delete') { await deleteMusicModel(parts[3]); return json(res, 200, musicReport()); }
         if (parts[4] === 'select') { selectMusicModel(parts[3]); return json(res, 200, musicReport()); }
         if (parts[4] === 'start') { await startMusic({ model: parts[3] }); return json(res, 200, musicReport()); }
       }
       if (parts[2] === 'stop') { await stopMusic(); return json(res, 200, musicReport()); }
-      if (parts[2] === 'output') { await setOutputDir(body.dir); return json(res, 200, musicReport()); }
-      if (parts[2] === 'generate') { const { file: _file, ...made } = await generateMusic(body, { who: 'Harn' }); return json(res, 200, made); }
+      if (parts[2] === 'inspect') return json(res, 200, await inspectMusicModel(body.url));
+      if (parts[2] === 'add') {
+        const model = await addMusicModel(body.url);
+        if (musicReport().canInstall) background(installMusicModel(model.id, { storage: typeof body.storage === 'string' ? body.storage : null }));
+        return json(res, 202, { id: model.id, name: model.name });
+      }
     } catch (error) {
       return json(res, error.status ?? 500, { error: error.message });
     }
@@ -382,7 +402,7 @@ async function api(req, res, url) {
       if (parts[2] === 'models' && parts[3]) {
         if (parts[4] === 'install') {
           if (!voiceReport().canInstall) return json(res, 409, { error: 'vLLM-Omni ne tourne ici que sur une carte Nvidia ou une Radeon RDNA4 avec Podman : installez ce modèle sur une autre machine Harn reliée à celle-ci, elle le prêtera' });
-          background(installVoiceModel(parts[3])); return json(res, 202, { ok: true });
+          background(installVoiceModel(parts[3], { storage: body.storage ?? null })); return json(res, 202, { ok: true });
         }
         if (parts[4] === 'delete') { await deleteVoiceModel(parts[3]); return json(res, 200, voiceReport()); }
         if (parts[4] === 'start') { await startVoice({ model: parts[3] }); return json(res, 200, voiceReport()); }
@@ -457,7 +477,7 @@ async function api(req, res, url) {
   // seulement depuis la fenêtre, sur un clic de l'utilisateur).
   if (parts[1] === 'engines' && parts[2] === 'watch') {
     if (!fromOurPage(req)) return json(res, 403, { error: 'À faire depuis la fenêtre de Harn' });
-    if (parts[3] === 'check') { background(checkEngines()); return json(res, 202, { ok: true }); }
+    if (parts[3] === 'check') { background(checkEngines()); background(checkSupport()); return json(res, 202, { ok: true }); }
     if (parts[3] === 'apply') {
       const body = await new Response(req).json().catch(() => ({}));
       if (getState().engineWatch?.applying) return json(res, 409, { error: 'Une mise à jour de moteur est déjà en cours' });
@@ -488,6 +508,19 @@ async function api(req, res, url) {
     if (body.usage && !['code', 'balanced', 'prose'].includes(body.usage)) return json(res, 400, { error: 'usage : code, balanced ou prose' });
     update((s) => { s.prefs = { ...s.prefs, ...(body.usage ? { usage: body.usage } : {}) }; });
     return json(res, 200, { prefs: getState().prefs });
+  }
+  // Niveau de réflexion d'un modèle, imposé à tous les clients (effort.mjs) ; null : retour au niveau préconisé.
+  if (url.pathname === '/api/effort') {
+    const body = await new Response(req).json().catch(() => ({}));
+    const model = modelById(body.modelId);
+    if (!model) return json(res, 404, { error: 'Modèle inconnu' });
+    if (body.level != null && !effortChoices(model).includes(body.level)) return json(res, 400, { error: `Niveaux de ce modèle : ${effortChoices(model).join(', ') || 'aucun, il ne réfléchit pas'}` });
+    update((s) => {
+      const effort = { ...s.prefs?.effort };
+      if (body.level == null || body.level === defaultEffort(model)) delete effort[model.id]; else effort[model.id] = body.level;
+      s.prefs = { ...s.prefs, effort };
+    });
+    return json(res, 200, { prefs: getState().prefs, value: effortOf(model) });
   }
   if (url.pathname === '/api/setup/start') { background(runFirstSetup()); return json(res, 202, { ok: true }); }
   if (url.pathname === '/api/hardware/refresh') return json(res, 200, await refreshHardware());
@@ -529,7 +562,9 @@ async function api(req, res, url) {
     const body = await new Response(req).json().catch(() => ({}));
     const options = { base: body.base, url: body.url, sampling: body.sampling ?? null, reasoning: typeof body.reasoning === 'boolean' ? body.reasoning : null,
       name: typeof body.name === 'string' && body.name.trim() ? body.name.trim().slice(0, 80) : null,
-      card: body.card && typeof body.card === 'object' ? body.card : null };
+      card: body.card && typeof body.card === 'object' ? body.card : null,
+      // Le disque choisi dans la fenêtre ; une demande de pi va sur celui par défaut.
+      storage: fromOurPage(req) && typeof body.storage === 'string' ? body.storage : null };
     if (fromOurPage(req)) {
       try { installLora(options); return json(res, 202, customJobState()); } catch (error) { return json(res, 409, { error: error.message }); }
     }
@@ -608,7 +643,11 @@ async function api(req, res, url) {
   }
   if (parts[1] === 'models' && parts[2] && modelById(parts[2])) {
     const id = parts[2];
-    if (parts[3] === 'install') { background(installAndTune(id)); return json(res, 202, { ok: true }); }
+    if (parts[3] === 'install') {
+      const body = await new Response(req).json().catch(() => ({}));
+      background(installAndTune(id, () => {}, { storage: typeof body.storage === 'string' ? body.storage : null }));
+      return json(res, 202, { ok: true });
+    }
     if (parts[3] === 'activate') {
       // Refus immédiat (banc d'un autre modèle en cours) : l'interface l'affiche au lieu de rien.
       const blocked = activationBlocker(id);
@@ -650,7 +689,7 @@ async function api(req, res, url) {
       const launched = await launchPi(helper, `L’installation de « ${displayName(failed)} » (identifiant ${id}) a échoué. Utilise le skill depanner-une-installation pour comprendre pourquoi et la relancer si c’est possible.`);
       return json(res, 200, { ...launched, helper });
     }
-    if (parts[3] === 'iq') { background(runIq(id).then(() => runAnalysis())); return json(res, 202, { ok: true }); }
+    if (parts[3] === 'iq') { background(runIq(id, { final: parts[4] === 'finale' }).then(() => runAnalysis())); return json(res, 202, { ok: true }); }
     if (parts[3] === 'bench') { background(benchWithProgress(id).then(() => runAnalysis())); return json(res, 202, { ok: true }); }
   }
   // Un identifiant que le catalogue ne connaît pas : le dire, pi lit cette réponse.
@@ -683,6 +722,32 @@ function openWindow() {
   }
 }
 
+// ── Les emplacements des modèles (storage.mjs) ──
+// Le nom lisible de chaque unité, et ce qui empêche de la déplacer (elle sert ou s'installe).
+function storageLabels() {
+  const labels = {};
+  for (const id of Object.keys(getState().models ?? {})) { const m = modelById(id); if (m) labels[id] = displayName(m); }
+  for (const id of Object.keys(getState().images?.models ?? {})) labels[`image/${id}`] = `Images · ${imageModelById(id)?.name ?? id}`;
+  for (const id of Object.keys(getState().voice?.models ?? {})) labels[`voice/${id}`] = `Voix · ${voiceModelById(id)?.name ?? id}`;
+  return labels;
+}
+function storageBusy(rel) {
+  const state = getState();
+  const [kind, id] = rel.includes('/') ? rel.split('/') : ['text', rel];
+  if (kind === 'image') return state.images?.models?.[id]?.installing || state.images?.job?.model === id ? 'Ce modèle d’images s’installe ou travaille : attendez la fin' : null;
+  if (kind === 'voice') return voiceActivity().running === id || state.voice?.models?.[id]?.installing ? 'Cette voix tourne ou s’installe : arrêtez-la d’abord' : null;
+  if (rel === 'music') return state.music?.running || Object.values(state.music?.models ?? {}).some((m) => m.installing) ? 'La musique tourne ou s’installe : arrêtez-la d’abord' : null;
+  const loaded = (engineId) => ['ready', 'loading'].includes(state.engines?.[engineId]?.status);
+  if (rel === 'strata-data') return Object.keys(state.engines ?? {}).some((engineId) => modelById(engineId)?.engine === 'strata' && loaded(engineId)) ? 'Un modèle Strata est chargé : déchargez-le d’abord' : null;
+  const entry = state.models?.[rel] ?? {};
+  if (entry.installing || entry.tuning || entry.phase || busyWith() === rel) return 'Ce modèle s’installe ou passe son banc : attendez la fin';
+  if (loaded(rel) || state.active?.modelId === rel && ['ready', 'loading'].includes(state.active?.status)) return 'Ce modèle est chargé : déchargez-le d’abord';
+  return null;
+}
+async function storageReport() {
+  return { roots: await storageRoots(), units: await listUnits(storageLabels()) };
+}
+
 async function main() {
   await loadState();
   await loadCustomModels();
@@ -696,7 +761,7 @@ async function main() {
   await internalKey();
   setActivator(activate, busyWith, gpuFree);
   setVoice({ speak, start: startVoice, offer: voiceOffer, stream: openStream });
-  setMusic({ generate: generateMusic, list: listMusic, file: musicFile });
+  setMusic({ generate: generateMusic });
   setCombos(comboRequest, { list: comboPresets, resolve: resolveCombo });
   // Les images des clients OpenAI (/v1/images/generations) : faites dans un dossier à part, renvoyées
   // en base64, puis effacées (le client les garde, Harn ne les accumule pas).
@@ -733,9 +798,9 @@ async function main() {
     watchForUpdates();
     watchHub();
     watchEngines();
+    watchSupport();
     watchImageHub();
     watchIdle();
-    watchCombo();
     const state = getState();
     // Le réseau local se rouvre au démarrage s'il l'était, et seulement si une clé le garde.
     startPeers().catch((error) => console.error(`[harn] autres machines : ${error.message}`));

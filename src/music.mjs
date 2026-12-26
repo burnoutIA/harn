@@ -1,16 +1,17 @@
 import { spawn } from 'node:child_process';
 import { createWriteStream, existsSync } from 'node:fs';
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { activate } from './activation.mjs';
 import { killTree, spareRuntime, stopEngine } from './engine.mjs';
 import { holdGpu, releaseGpu, withGpu } from './gpu-queue.mjs';
 import { sampleGpu } from './hardware.mjs';
 import { getLive } from './metrics.mjs';
-import { AUDIO_FORMATS, BASE_TASKS, componentsOf, MUSIC_MODELS, musicModelById, musicRequest, TRACKS } from './music-models.mjs';
+import { AUDIO_FORMATS, BASE_TASKS, componentsOf, inspectMusicRepo, MUSIC_MODELS, musicRequest, TRACKS } from './music-models.mjs';
 import { DIRS, PORTS } from './paths.mjs';
 import { installMusicEngine, MUSIC_ASSETS } from './runtimes.mjs';
 import { bus, getState, update } from './state.mjs';
+import { placeUnit } from './storage.mjs';
 import { stopVoice } from './voice.mjs';
 
 // La musique : ACE-Step 1.5 (music-models.mjs) servi par src/assets/ace-step/serve.py, un serveur
@@ -19,15 +20,15 @@ import { stopVoice } from './voice.mjs';
 // rien générer, ou dès qu'un modèle de texte, une image ou la voix veulent la carte. Le modèle de
 // texte déchargé pour lui revient quand il s'arrête de lui-même.
 //
-// Chaque morceau est rangé dans le dossier de la musique (réglable : un disque à part, la musique
-// s'accumule), avec à côté un .json : la demande et ce que le modèle de langue a choisi.
+// Harn ne garde aucun morceau : chacun est fait dans un dossier de travail, renvoyé à l'application
+// qui l'a demandé (c'est elle qui range la musique), puis effacé.
 
 const IDLE_MS = 10 * 60_000;
 const START_TIMEOUT_MS = 10 * 60_000;
 const GENERATE_TIMEOUT_MS = 30 * 60_000;
 const MAX_SRC_BYTES = 100 * 1024 * 1024;
 const CHECKPOINTS = () => path.join(DIRS.models, 'music', 'checkpoints');
-const DEFAULT_OUTPUT = () => path.join(DIRS.data, 'music');
+const WORK = () => path.join(DIRS.data, 'music-tmp');
 const failure = (status, message) => Object.assign(new Error(message), { status });
 
 const musicState = () => getState().music ?? {};
@@ -40,6 +41,10 @@ const vendor = () => getState().hardware?.primary?.vendor ?? null;
 export const musicHere = () => process.platform === 'linux' && ['nvidia', 'amd'].includes(vendor());
 const NO_MUSIC_HERE = 'La musique demande Linux et une carte Nvidia ou une Radeon (PyTorch Cuda ou ROCm)';
 
+// Les modèles : ceux de music-models.mjs, puis ceux ajoutés depuis Hugging Face (state.music.added).
+export const allMusicModels = () => [...MUSIC_MODELS, ...(musicState().added ?? [])];
+export const musicModelById = (id) => allMusicModels().find((model) => model.id === id) ?? null;
+
 // Installé : le moteur pour cette carte, et chaque composant du modèle sur le disque.
 const installedHere = (id) => {
   const model = musicModelById(id);
@@ -47,34 +52,43 @@ const installedHere = (id) => {
   return Boolean(model && entryOf(id).installedAt && runtime?.vendor === vendor() && existsSync(runtime.venv)
     && componentsOf(model).every((c) => existsSync(path.join(CHECKPOINTS(), c))));
 };
-const installedModels = () => MUSIC_MODELS.filter((m) => installedHere(m.id));
+const installedModels = () => allMusicModels().filter((m) => installedHere(m.id));
 export const musicInstalled = () => installedModels().length > 0;
 // Pour le ménage de models/ (cleanup.mjs) : tout models/music, installé ou non. Des poids posés là
 // avant l'installation (la disposition d'ACE-Step) sont repris par elle sans retéléchargement.
 export const musicPathsInUse = () => [path.join(DIRS.models, 'music')];
 
-// ── Le dossier de la musique ──
-export const outputDir = () => musicState().outputDir || DEFAULT_OUTPUT();
-export async function setOutputDir(dir) {
-  const wanted = String(dir ?? '').trim();
-  if (!wanted) { patch({ outputDir: null }); return outputDir(); }
-  if (!path.isAbsolute(wanted)) throw failure(400, 'Un chemin complet, qui commence par /');
-  // Le dossier doit exister : un disque pas encore monté ne doit pas devenir un dossier vide sur le
-  // disque système.
-  if (!(await stat(wanted).catch(() => null))?.isDirectory()) throw failure(400, `Dossier introuvable : ${wanted} (un disque pas monté ?)`);
-  patch({ outputDir: wanted });
-  return wanted;
+// ── Ajouter depuis Hugging Face ──
+const slug = (text) => String(text).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9.]+/g, '-').replace(/^-|-$/g, '').slice(0, 50);
+const repoOf = (url) => String(url ?? '').trim().replace(/^https?:\/\/huggingface\.co\//, '').replace(/\/(tree|blob)\/.*$/, '').replace(/\/+$/, '');
+export async function inspectMusicModel(url) {
+  const repo = repoOf(url);
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw failure(400, 'Adresse attendue : https://huggingface.co/auteur/modele');
+  const known = allMusicModels().find((m) => m.repo.toLowerCase() === repo.toLowerCase());
+  if (known) return { model: known, known: true, problem: null };
+  return inspectMusicRepo(repo, fetch, { vramMiB: getState().hardware?.primary?.vramMiB ?? 0 });
 }
-async function ensureOutput() {
-  const dir = outputDir();
-  if (dir === DEFAULT_OUTPUT()) await mkdir(dir, { recursive: true });
-  if (!(await stat(dir).catch(() => null))?.isDirectory()) throw failure(409, `Le dossier de la musique est introuvable : ${dir}. Un disque pas monté ? À changer dans la vue Modèles, onglet Musique.`);
-  return dir;
+export async function addMusicModel(url) {
+  const { model, known, problem } = await inspectMusicModel(url);
+  if (known) return model;
+  if (problem) throw failure(400, problem);
+  let id = slug(model.repo.split('/')[1]);
+  for (let n = 2; musicModelById(id); n += 1) id = `${slug(model.repo.split('/')[1])}-${n}`;
+  const what = model.kind === 'lm' ? 'modèle de langue' : model.role === 'base' ? 'modèle de base (pistes)' : `modèle des chansons${model.turbo ? ', turbo' : ''}`;
+  const added = {
+    id, name: model.name, custom: true, repo: model.repo, license: model.license ?? '—',
+    tagline: `Ajouté depuis Hugging Face (${model.repo}) : ${what}, avec les composants officiels ACE-Step ${model.size === 'xl' ? 'XL' : '2B'} pour le reste.`,
+    turbo: model.turboComponent, base: model.base, lm: model.lm, sources: model.sources,
+    gigabytes: model.gigabytes, needMiB: model.needMiB, measured: false,
+  };
+  update((s) => { s.music ??= {}; s.music.added = [...(s.music.added ?? []), added]; });
+  return added;
 }
 
 // ── Installation ──
 const installs = new Map();
-export function installMusicModel(id) {
+// storage : l'emplacement des poids (storage.mjs), si models/music n'existe pas encore.
+export function installMusicModel(id, { storage = null } = {}) {
   const model = musicModelById(id);
   if (!model) return Promise.reject(failure(404, 'Modèle de musique inconnu'));
   if (!musicHere()) return Promise.reject(failure(409, NO_MUSIC_HERE));
@@ -87,9 +101,10 @@ export function installMusicModel(id) {
         if (text && text !== last) { last = text; patchModel(id, { detail: text }); }
       };
       try {
+        await placeUnit('music', storage);
         const runtime = await installMusicEngine(vendor(), onLog);
         patchModel(id, { detail: 'Poids du modèle' });
-        await runServe(runtime, ['download', '--components', componentsOf(model).join(',')], onLog);
+        await runServe(runtime, ['download', '--components', componentsOf(model).join(','), '--sources', JSON.stringify(model.sources ?? {})], onLog);
         patchModel(id, { installing: false, detail: null, error: null, installedAt: new Date().toISOString() });
         if (!musicState().selected) patch({ selected: id });
         bus.emit('toast', `${model.name} est installé`);
@@ -131,6 +146,7 @@ export async function deleteMusicModel(id) {
   for (const component of componentsOf(model)) if (!kept.has(component)) await rm(path.join(CHECKPOINTS(), component), { recursive: true, force: true });
   update((s) => {
     if (s.music?.models) delete s.music.models[id];
+    if (model.custom) s.music.added = (s.music.added ?? []).filter((x) => x.id !== id);
     if (s.music?.selected === id) s.music.selected = null;
   });
 }
@@ -142,7 +158,7 @@ export function selectMusicModel(id) {
 // Le modèle d'une demande : celui demandé, sinon le choisi, sinon le premier installé.
 function pickModel(requested) {
   if (requested) {
-    if (!musicModelById(requested)) throw failure(404, `Modèle de musique inconnu : ${requested}. Connus : ${MUSIC_MODELS.map((m) => m.id).join(', ')}`);
+    if (!musicModelById(requested)) throw failure(404, `Modèle de musique inconnu : ${requested}. Connus : ${allMusicModels().map((m) => m.id).join(', ')}`);
     if (!installedHere(requested)) throw failure(409, `${musicModelById(requested).name} n’est pas installé ici`);
     return requested;
   }
@@ -262,9 +278,9 @@ export async function stopMusic({ restore = true } = {}) {
 }
 
 // ── Générer ──
-// L'audio source (base64 ou data URL) écrit dans un fichier temporaire, le temps de la demande.
+// L'audio de départ (base64 ou data URL), écrit dans le dossier de travail le temps de la demande.
 const EXT_OF_MIME = { 'audio/flac': 'flac', 'audio/x-flac': 'flac', 'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/wave': 'wav', 'audio/mpeg': 'mp3', 'audio/mp3': 'mp3', 'audio/ogg': 'ogg', 'audio/opus': 'ogg' };
-async function writeSource(value, format) {
+async function writeSource(dir, value, format) {
   const text = String(value ?? '');
   const m = /^data:([\w/+.-]+);base64,(.*)$/s.exec(text);
   const ext = m ? EXT_OF_MIME[m[1].toLowerCase()] : ({ flac: 'flac', wav: 'wav', mp3: 'mp3', ogg: 'ogg', opus: 'ogg' })[String(format ?? '').toLowerCase()];
@@ -272,22 +288,13 @@ async function writeSource(value, format) {
   const bytes = Buffer.from(m ? m[2] : text, 'base64');
   if (bytes.length < 1000) throw failure(400, 'src_audio vide ou illisible');
   if (bytes.length > MAX_SRC_BYTES) throw failure(400, 'src_audio limité à 100 Mo');
-  const dir = path.join(DIRS.data, 'music-tmp');
-  await mkdir(dir, { recursive: true });
-  const file = path.join(dir, `src-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`);
+  const file = path.join(dir, `source.${ext}`);
   await writeFile(file, bytes);
-  return file;
-}
-// Un morceau déjà rangé dans le dossier de la musique, désigné par son nom (src_name).
-const NAME = /^[\w.-]+\.(flac|mp3|wav|opus)$/;
-async function existingSource(name) {
-  if (!NAME.test(String(name))) throw failure(400, 'src_name : le nom d’un morceau du dossier de la musique');
-  const file = path.join(outputDir(), name);
-  if (!(await stat(file).catch(() => null))?.isFile()) throw failure(404, `Morceau introuvable : ${name}`);
   return file;
 }
 
 // body : la demande d'une application (music-models.mjs, musicRequest). who : qui la fait.
+// Rend l'audio (audio : Buffer) et ce que le modèle a choisi ; rien ne reste sur le disque.
 export async function generateMusic(body = {}, { who = 'api' } = {}) {
   if (!musicHere()) throw failure(409, NO_MUSIC_HERE);
   const id = pickModel(body.model ?? null);
@@ -295,14 +302,11 @@ export async function generateMusic(body = {}, { who = 'api' } = {}) {
   const model = musicModelById(id);
   const task = body.task ?? 'text2music';
   if (BASE_TASKS.has(task) && !model.base) throw failure(400, `${model.name} n’a pas de modèle de base : la tâche ${task} lui est impossible`);
-  const dir = await ensureOutput();
-  const temp = body.src_audio ? await writeSource(body.src_audio, body.src_format) : null;
+  const work = path.join(WORK(), `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  await mkdir(work, { recursive: true });
   try {
-    const src = temp ?? (body.src_name ? await existingSource(body.src_name) : null);
+    const src = body.src_audio ? await writeSource(work, body.src_audio, body.src_format) : null;
     const request = musicRequest(body, { src });
-    const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
-    const work = path.join(dir, `.harn-${stamp}-${Math.random().toString(36).slice(2, 8)}`);
-    await mkdir(work, { recursive: true });
     generating += 1;
     let answer;
     try {
@@ -312,7 +316,7 @@ export async function generateMusic(body = {}, { who = 'api' } = {}) {
         const res = await fetch(`http://127.0.0.1:${PORTS.music}/generate`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ ...request, out_dir: work }),
+          body: JSON.stringify({ ...request, out_dir: path.join(work, 'out') }),
           signal: AbortSignal.timeout(GENERATE_TIMEOUT_MS),
         }).catch((error) => { throw new Error(`Le serveur de musique ne répond pas : ${error.message}`); });
         const data = await res.json().catch(() => ({}));
@@ -324,41 +328,13 @@ export async function generateMusic(body = {}, { who = 'api' } = {}) {
       update((s) => { if (s.music) s.music.job = null; });
       touch();
     }
-    // Rangé sous un nom lisible : date, tâche (et piste), graine.
-    const label = [stamp, task, request.track].filter(Boolean).join('-');
-    let name = `${label}-${answer.seed ?? 'x'}.${request.format}`;
-    for (let n = 2; existsSync(path.join(dir, name)); n += 1) name = `${label}-${answer.seed ?? 'x'}-${n}.${request.format}`;
-    const file = path.join(dir, name);
-    await rename(answer.file, file);
-    await rm(work, { recursive: true, force: true });
-    const { src_audio: _src, ...asked } = request;
-    const record = {
-      name, model: id, task, who, createdAt: new Date().toISOString(), seconds: answer.seconds, seed: answer.seed, dit: answer.dit,
-      request: { ...asked, src_name: body.src_name ?? (temp ? '(audio envoyé)' : null) }, metas: answer.metas,
-    };
-    await writeFile(file.replace(/\.[^.]+$/, '.json'), `${JSON.stringify(record, null, 2)}\n`);
+    const audio = await readFile(answer.file);
     patchModel(id, { lastSeconds: answer.seconds });
-    return { ...record, file, mime: AUDIO_FORMATS[request.format] };
+    const { src_audio: _src, ...asked } = request;
+    return { audio, mime: AUDIO_FORMATS[request.format], format: request.format, model: id, task, seconds: answer.seconds, seed: answer.seed, metas: answer.metas, request: asked };
   } finally {
-    if (temp) await rm(temp, { force: true });
+    await rm(work, { recursive: true, force: true });
   }
-}
-
-// Les derniers morceaux du dossier, d'après leurs .json : pour la vue et les applications.
-export async function listMusic({ limit = 30 } = {}) {
-  const dir = outputDir();
-  const names = (await readdir(dir).catch(() => [])).filter((n) => n.endsWith('.json')).sort().reverse().slice(0, limit);
-  const out = [];
-  for (const n of names) {
-    const record = JSON.parse(await readFile(path.join(dir, n), 'utf8').catch(() => 'null'));
-    if (record?.name && existsSync(path.join(dir, record.name))) out.push(record);
-  }
-  return out;
-}
-export async function musicFile(name) {
-  const file = await existingSource(name);
-  const ext = path.extname(name).slice(1);
-  return { file, mime: AUDIO_FORMATS[ext] ?? 'application/octet-stream', bytes: await readFile(file) };
 }
 
 // ── Ce que voit l'interface ──
@@ -372,13 +348,12 @@ export function musicReport() {
     error: m.error ?? null,
     job: m.job ?? null,
     selected: installedModels().find((x) => x.id === m.selected)?.id ?? installedModels()[0]?.id ?? null,
-    outputDir: outputDir(),
     tracks: TRACKS,
-    models: MUSIC_MODELS.map((model) => {
+    models: allMusicModels().map((model) => {
       const entry = entryOf(model.id);
       return {
         id: model.id, name: model.name, tagline: model.tagline, license: model.license, repo: model.repo, gigabytes: model.gigabytes,
-        needMiB: model.needMiB, measured: model.measured, fits: !vram || vram >= model.needMiB,
+        needMiB: model.needMiB, measured: model.measured, fits: !vram || vram >= model.needMiB, custom: Boolean(model.custom),
         installing: Boolean(entry.installing), detail: entry.detail ?? null, error: entry.error ?? null, installed: installedHere(model.id), lastSeconds: entry.lastSeconds ?? null,
       };
     }),
@@ -391,5 +366,6 @@ export function resetMusicState() {
     if (!s.music) return;
     s.music = { ...s.music, status: 'stopped', running: null, job: null };
     for (const [id, entry] of Object.entries(s.music.models ?? {})) if (entry.installing) s.music.models[id] = { ...entry, installing: false, detail: null };
+    delete s.music.outputDir;
   });
 }

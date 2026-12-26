@@ -48,4 +48,6 @@ export const PORTS = {
   radianceNative: Number(process.env.HARN_RADIANCE_NATIVE_PORT ?? 4758),
   // La musique (ACE-Step 1.5, music.mjs) : le serveur de Harn, src/assets/ace-step/serve.py.
   music: Number(process.env.HARN_MUSIC_PORT ?? 4759),
+  // Paiton (ElioVP, vLLM pour la R9700 dans Podman).
+  paiton: Number(process.env.HARN_PAITON_PORT ?? 4760),
 };

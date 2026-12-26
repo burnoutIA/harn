@@ -139,25 +139,25 @@ texte qui tient. Le réglage du banc reste le même, seul le contexte change, et
 combo ; un cache f16 qu'il faudrait raccourcir passe d'abord en q8_0 (sans perte mesurée). Qwen3-TTS 1.7B y passe en forme compacte (fp8, 2048 jetons par requête) : 5,3 Go au lieu
 de 6,9.
 
-Tant que le combo tient, une demande qui obligerait à décharger l'un de ses modèles est refusée
-(409), au lieu de le décharger. Cela vaut pour un autre modèle qui ne tient pas à côté, une autre
-voix, une image ou un banc. Un modèle qui tient à côté sans rien déplacer se charge normalement.
-Comme un modèle seul, le combo rend la carte après 10 minutes sans requête, mais toujours en
-entier : ses deux modèles partent ensemble (`idleMinutes`, `0` pour le garder).
+Le combo reste chargé tant que personne d'autre ne demande la carte, sans limite de temps. Quand
+un autre modèle qui ne tient pas à côté, une autre voix, une image ou un banc la demande, le combo
+cède s'il ne sert pas : il s'arrête en entier (ses deux modèles partent ensemble). S'il est en
+train de répondre ou de démarrer, la demande est refusée (409). Un modèle qui tient à côté sans rien
+déplacer se charge normalement. Épinglé (`"keep": true`, case « Épingler »), il refuse toujours.
 
 - **Appelé par son nom, comme un modèle** : `texte+voix` (par exemple
   `inkling-2-mini-radiance+qwen3-tts-1.7b-base`) figure dans `/v1/models` et dans les modèles de pi.
   Une requête qui le nomme lance le combo s'il ne tient pas déjà la carte (une à deux minutes),
   puis elle est servie par son modèle de texte ; `/v1/audio/start`, `/v1/audio/speech` et le flux
-  `/v1/audio/speech/stream?model=texte+voix` vont à sa voix. Un autre combo en place : 409. Rien
-  ne reste chargé, il repart après 10 minutes sans requête. Sont listés les combos mesurés pour
+  `/v1/audio/speech/stream?model=texte+voix` vont à sa voix. Un autre combo en place : 409. Il
+  reste chargé jusqu'à ce qu'un autre modèle réclame la carte. Sont listés les combos mesurés pour
   cette carte (`src/combo-presets.mjs`) et ceux que la machine a déjà lancés avec succès, avec ce
   qu'ils y ont pris (`GET /v1/combos` les donne dans `presets`).
 - Dans la fenêtre : vue Modèles, section **Combo** (les combos prêts, avec Lancer ; ou deux
   modèles au choix : Prévoir, Lancer, Arrêter).
 - Par l'API, avec la clé : `POST /v1/combos/plan` calcule sans rien charger. `POST /v1/combos/start`
   charge, avec `{"models": ["swift15-q27-iq3s-mtp", "qwen3-tts-1.7b-base"]}`, et en option
-  `"minContext": 65536` (refusé en dessous) et `"idleMinutes"`. `POST /v1/combos/stop` arrête
+  `"minContext": 65536` (refusé en dessous) et `"keep": true` (épinglé). `POST /v1/combos/stop` arrête
   (`{"unload": false}` laisse les modèles chargés, sans réserve). `GET /v1/combos` lit l'état. Un
   refus (409) donne le plan, avec ce qui manque.
 - **Sur une autre machine** : les mêmes noms suffixés (`swift15-q27-iq3s-mtp@pc2`,
@@ -287,7 +287,7 @@ entraîné sans.
 
 ## Intelligence et note globale
 
-Chaque modèle installé passe le **banc d'intelligence** de Harn : une note jusqu'à 125, commune
+Chaque modèle installé passe le **banc d'intelligence** de Harn : une note jusqu'à 150, commune
 à tous les modèles, corrigée automatiquement (réponses uniques, appels d'outils contrôlés, numéros
 de ligne des erreurs, code exécuté contre des tests dans une bulle bubblewrap), sans modèle juge.
 
@@ -305,14 +305,19 @@ Un domaine réussi en entier passe au **palier expert** (25 points de plus, d'o�
 Python, du Node et du Rust exécutés contre des tests, déboguer du React et du Twig, la cascade
 CSS, des outils paginés ou à données incohérentes, un journal deux fois plus long. Les petits
 modèles ne le jouent jamais : il ne sert qu'à départager les gros.
+
+Un modèle au palier expert dans les cinq domaines joue enfin la **finale**, jusqu'à 25 points de plus :
+un petit projet à réparer et à compléter avec des outils (lire, chercher, modifier, lancer les tests), d'après
+des tickets et des règles écrites, noté sur 40 contrôles cachés. Trois minutes pour les plus rapides, jusqu’à vingt-cinq pour les plus lents. « Jouer la finale » la passe seule, pour un modèle déjà testé.
 La longueur de réflexion n'entre pas dans la note : un modèle qui écrit plus de 1800 tokens par
 réponse au palier difficile (le seul que tous jouent) porte le marqueur « Bavard » (il est plus
 lent à l'usage, pas moins juste). « Retester l'intelligence »
 relance le banc.
 
-La **note globale** dit ce que vaut un modèle sur cette machine : intelligence 40 %, taille 25 %
-(un MoE compte pour 75 % de ses paramètres), temps de réponse 20 % (tokens par réponse ÷ tok/s
-mesurés : un modèle rapide mais bavard répond moins vite), contexte 15 %. Au-delà de 100 au banc
+La **note globale** dit ce que vaut un modèle sur cette machine : intelligence 60 %, taille 10 %
+(un MoE compte pour 75 % de ses paramètres), temps de réponse 15 % (tokens par réponse ÷ tok/s
+mesurés : un modèle rapide mais bavard répond moins vite ; 6 s ou moins donnent le maximum ; une fois la finale jouée, c'est sa durée
+qui compte, de 2 minutes pour le maximum à 30 minutes pour zéro), contexte 15 %. Au-delà de 100 au banc
 d'intelligence, la note globale peut dépasser 100. C'est elle qui
 désigne le « Meilleur choix ici » (parmi les modèles qui tiennent 100k de contexte à 40 tok/s)
 et qui fait proposer, sur l'accueil, un modèle installé mieux
@@ -339,7 +344,9 @@ Règles qui valent partout :
   elle, le préfill retombe sur la mémoire hôte, sans erreur. Une variante qui l'entame est
   écartée, même si elle va plus vite.
 - **Vision sur CPU** (`--no-mmproj-offload`) : environ 0,9 Gio rendu au contexte.
-- **Raisonnement `medium` par défaut**, car `xhigh` vide les réponses sur les runs longs.
+- **Niveau de réflexion réglé dans Harn**, sur la carte de chaque modèle : celui que demande un
+  harnais (Copilot…) est ignoré. Par défaut, celui de la fiche, sinon `medium`, car `xhigh` vide
+  les réponses sur les runs longs. Seul `enable_thinking: false` d'une application reste respecté.
 - **Débit lu dans les compteurs du moteur** (`/slots`, `timings`).
 - **Fenêtre annoncée à pi = la vraie fenêtre**, plafond de sortie indépendant.
 - **Un seul moteur sur la carte**, avec reprise des orphelins par PID.

@@ -106,9 +106,14 @@ export function mtpPlan(profile) {
 }
 
 // DFlash2 coûte ~2,7 Gio de VRAM plus son brouillon : seulement avec de la marge.
+// Réservé au banc : celui de Qwen3.8 (1,1 Go) et ses tampons prennent ~0,9 Gio sur RTX 3090 (b11430, 124k), 1 200 Mio
+// avec la marge ; un plus gros (Muse Glimmer 1.5 : 1,9 Go) compte sa taille.
+export const dflashMiB = (model) => Math.max(1200, Math.ceil((model.dflash?.bytes ?? 0) / 2 ** 20) + 110);
+// RDNA 4 sous llama.cpp officiel : seulement un brouillon livré avec le modèle (R9700, Vulkan b13491, Muse
+// Glimmer 1.5, n=7 : 83 tok/s en code) ; les autres passent par les réglages de RDNA Boosts.
 export function dflashEligible(model, profile, headroomMiB) {
-  return Boolean(model.dflash) && profile.arch !== 'cpu' && ['ampere', 'ada', 'hopper', 'blackwell'].includes(profile.arch)
-    && headroomMiB !== null && headroomMiB >= 1200 + 1536;
+  return Boolean(model.dflash) && profile.arch !== 'cpu' && (['ampere', 'ada', 'hopper', 'blackwell'].includes(profile.arch) || (profile.arch === 'rdna4' && Boolean(model.dflash.bundled)))
+    && headroomMiB !== null && headroomMiB >= dflashMiB(model) + 1536;
 }
 
 // Ce qu'on peut dire de la machine sans rien mesurer, en mots simples.

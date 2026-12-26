@@ -1,0 +1,1754 @@
+From 073a767d62d35ed2e0b8430e1f4aa0830ce5c883 Mon Sep 17 00:00:00 2001
+From: Kezi <notkezi@proton.me>
+Date: Sat, 19 Dec 2026 01:50:01 +0100
+Subject: [PATCH 1/6] museglimmer: support Muse Glimmer 1.5 template, chat
+ channels, and compressed video
+
+- Jinja: support unparenthesized single test arguments and implement Python
+  identity semantics for `sameas` (`is sameas false`, `is not sameas false`),
+  so the stock Muse Glimmer 1.5 chat_template.jinja compiles unmodified.
+- Chat parser: add a self-contained Muse Glimmer channel router (mirroring
+  `harmony_feed`) for multi-recipient channel framing (`to=self`, `to=user`,
+  `to=commentary`, direct and parallel `to=<tool>` transitions) without
+  modifying the generic tag state machine. Quoted ATEM blocks or bare openers
+  inside `to=self` stay strictly in reasoning and never become tool calls or
+  leak into content (Fixes #1473).
+- Vision/video: support `vision_config.video_compression_ratio: 4` (2x2
+  spatial average pooling via `pixtral_merge` + `pool_cols` + `pixtral_merge`
+  on video passes only, and `video_factor = patch * merge * pool_factor` in
+  the processor), keeping image passes and Muse Glimmer 1.0 (`ratio == 1`)
+  unchanged. Keep image and video encoder passes separated so `RadBatch::enc`
+  identifies the pass modality accurately.
+---
+ .../rad_block_museglimmer_vision.h            | 142 +++++-
+ core/engine_mm.cpp                            |   5 +-
+ core/mm/processor.cpp                         |  50 +-
+ core/mm/processor.h                           |  13 +-
+ core/sched/batch.cpp                          |  14 +-
+ core/text/chatparse.cpp                       | 385 ++++++++++++++-
+ tests/chat_test.cpp                           |  29 ++
+ tests/chatparse_test.cpp                      | 441 ++++++++++++++++++
+ tests/mm_test.cpp                             |  90 ++++
+ tests/museglimmer_test.cpp                    | 145 ++++++
+ vendor/SHA256SUMS                             |   6 +-
+ vendor/UPSTREAM                               |   4 +-
+ vendor/llama/common/jinja/parser.cpp          |  27 +-
+ vendor/llama/common/jinja/value.cpp           |  19 +-
+ 14 files changed, 1339 insertions(+), 31 deletions(-)
+
+diff --git a/arch/museglimmer/rad_block_museglimmer_vision.h b/arch/museglimmer/rad_block_museglimmer_vision.h
+index 0105146e..39f780f1 100644
+--- a/arch/museglimmer/rad_block_museglimmer_vision.h
++++ b/arch/museglimmer/rad_block_museglimmer_vision.h
+@@ -230,6 +230,7 @@ struct MuseTower {
+     int64_t depth = 0, width = 0, heads = 0, head_dim = 0, ff = 0, patch = 0, temporal = 0;
+     int64_t merge = 0, side = 0, npos = 0, proj_ff = 0, out_hidden = 0, n_embd = 0;
+     int64_t patch_dim = 0, P = 0;
++    int64_t video_compression = 1, video_pool = 1;
+     double  eps = 1e-5;          /* ln_pre / ln_post; the blocks hard-code 1e-5 */
+     float   theta = 10000.0f;
+     bool    on = false;
+@@ -247,10 +248,11 @@ struct MuseTower {
+     MuseVisionLinear a1, a2, proj;
+     MuseVisionAct a_width, a_ff, a_merged, a_projector;
+     rad_op op_patch = 0, op_pos = 0, op_lpre = 0, op_wo = 0, op_gidx = 0, op_ginv = 0;
+-    rad_op op_lpost = 0, op_merge = 0, op_g1 = 0, op_g2 = 0, op_perc = 0;
++    rad_op op_lpost = 0, op_merge = 0, op_vpool = 0, op_vmerge = 0, op_g1 = 0, op_g2 = 0, op_perc = 0;
+     rad_buf b_x = 0, b_h = 0, b_p = 0, b_qkv = 0, b_att = 0, b_ff = 0;
+-    rad_buf b_idx = 0, b_inv = 0, b_pos = 0, b_cuw = 0;
++    rad_buf b_idx = 0, b_inv = 0, b_pos = 0, b_cuw = 0, b_vcrd = 0;
+     rad_buf b_mh = 0, b_m1 = 0, b_m2 = 0, b_out = 0;
++    mutable std::vector<int32_t> host_vcrd;
+     char    sec[48] = {};
+ 
+     /* Whether the container carries this family's tower. */
+@@ -308,12 +310,41 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
+     }
+     npos = side * side;
+     /* The merge is `pixtral_merge`, whose kernels fold a 2x2 block: the only factor Muse Glimmer
+-     * ships and the only one the op serves. */
++     * ships and the only one the op serves. Muse Glimmer 1.5 adds `video_compression_ratio: 4`
++     * (2x2 spatial average pooling before pixel shuffle on video passes only; 1 on 1.0).
++     * Note: `grid_embed_pad` already indexes the position table with (row / H, col / W) ("ij"),
++     * matching Muse Glimmer 1.5's `use_ij_pos_encoding: true` while leaving 1.0 unchanged. */
+     if (merge != 2) {
+         fprintf(stderr, "radiance: museglimmer: this vision tower states merge_size %lld; the "
+                         "merge op folds a 2x2 block\n", (long long)merge);
+         return RAD_E_UNSUPPORTED;
+     }
++    video_compression = rad_meta_geti(m, "vision_config.video_compression_ratio",
++                                      rad_meta_geti(m, "processor.video_processor.video_compression_ratio", 1));
++    {
++        if (video_compression < 1) {
++            fprintf(stderr, "radiance: museglimmer: this vision tower states "
++                            "video_compression_ratio %lld; it must be a positive perfect square\n",
++                    (long long)video_compression);
++            return RAD_E_INVAL;
++        }
++        int64_t vp = (int64_t)std::sqrt((double)video_compression);
++        while (vp > 0 && vp > video_compression / vp) --vp;
++        while (vp + 1 <= video_compression / (vp + 1)) ++vp;
++        if (vp < 1 || video_compression % vp != 0 || video_compression / vp != vp) {
++            fprintf(stderr, "radiance: museglimmer: this vision tower states "
++                            "video_compression_ratio %lld; it must be a positive perfect square\n",
++                    (long long)video_compression);
++            return RAD_E_INVAL;
++        }
++        if (video_compression != 1 && video_compression != 4) {
++            fprintf(stderr, "radiance: museglimmer: this vision tower states "
++                            "video_compression_ratio %lld; it serves 1 or 4\n",
++                    (long long)video_compression);
++            return RAD_E_UNSUPPORTED;
++        }
++        video_pool = vp;
++    }
+     /* The exact-erf GELU is what this tower and its adapter state; another activation is another
+      * tower (the reference would compute a different function). */
+     const char* act = rad_meta_gets(m, "vision_config.hidden_act", "gelu");
+@@ -381,15 +412,16 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
+      * width and the projection is declared at it, so no separate check exists. */
+ 
+     const int64_t mm = merge * merge;
++    const int64_t vmm = mm * video_compression;
+     P = ctx->max_enc_patches;
+     if (ctx->shape_probe) {
+         /* A sizing declare: rows follow the probe's step (rounded to whole merged rows), keeping
+          * the activations out of the levels a decode step runs at. The kernel bands stay at the
+          * real pass: the engine runs the real declare's kernels at every level. */
+         const int64_t r = std::min<int64_t>(P, ctx->max_tok);
+-        P = std::max<int64_t>(mm, r / mm * mm);
++        P = std::max<int64_t>(vmm, r / vmm * vmm);
+     }
+-    if (P % mm) return RAD_E_SHAPE;
++    if (P % mm || (video_pool > 1 && P < vmm)) return RAD_E_SHAPE;
+     const int64_t R = P / mm;
+     const int64_t ACC = RAD_ACCESS_PER_REQUEST;
+     /* The window side in patches (the reference states it in pixels and divides by patch_size).
+@@ -485,12 +517,13 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
+     b_inv = decl_b(b, nm.f("v.inv"), RAD_I32,  { P });
+     b_pos = decl_b(b, nm.f("v.pos"), RAD_I32,  { 2, P });
+     b_cuw = decl_b(b, nm.f("v.cuw"), RAD_I32,  { P + 1 });
++    b_vcrd = video_pool > 1 ? decl_b(b, nm.f("v.vcrd"), RAD_I32, { 4, R }) : 0;
+     b_mh  = decl_b(b, nm.f("v.mh"),  RAD_BF16, { R, mm * width });
+     b_m1  = decl_b(b, nm.f("v.m1"),  RAD_BF16, { R, proj_ff });
+     b_m2  = decl_b(b, nm.f("v.m2"),  RAD_BF16, { R, proj_ff });
+     b_out = decl_b(b, nm.f("v.out"), RAD_BF16, { R, n_embd });
+     if (!b_x || !b_h || !b_p || !b_qkv || !b_att || !b_ff || !b_idx || !b_inv || !b_pos || !b_cuw ||
+-        !b_mh || !b_m1 || !b_m2 || !b_out)
++        (video_pool > 1 && !b_vcrd) || !b_mh || !b_m1 || !b_m2 || !b_out)
+         return RAD_E_INVAL;
+ 
+     bool width_i8 = false, ff_i8 = false;
+@@ -580,6 +613,25 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
+                                        RAD_INT("merge", merge), RAD_STR("dtype", "bf16")),
+                             RAD_NOWEIGHTS),
+                   { b_x }, { b_mh });
++    op_vpool = 0;
++    op_vmerge = 0;
++    if (video_pool > 1) {
++        /* Muse Glimmer 1.5 compressed video: fold each 2x2 patch block with op_merge into
++         * channel-major [P/4, 4*width], average the 4 consecutive spatial entries per channel in
++         * f32 back to [P/4, width] with pool_cols, then fold the pooled grid with op_vmerge. */
++        op_vpool  = rw(b, RAD_OP(b, "pool_cols",
++                                 RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", mm * width),
++                                            RAD_INT("k", mm), RAD_STR("dtype", "bf16")),
++                                 RAD_NOWEIGHTS),
++                       { b_mh }, { b_h });
++        op_vmerge = rw(b, RAD_OP(b, "pixtral_merge",
++                                 RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", width),
++                                            RAD_INT("merge", merge), RAD_STR("dtype", "bf16")),
++                                 RAD_NOWEIGHTS),
++                       { b_h, b_vcrd }, { b_mh });
++        if (!op_vpool || !op_vmerge) return RAD_E_INVAL;
++        host_vcrd.assign((size_t)(4 * R), 0);
++    }
+     /* The adapter: both linears bias-less, gelu between and after (the reference's
+      * act(fc2(act(fc1(x))))). The GELU stays its own op, as it was on the BF16 path. */
+     RAD_ARCH_TRY(a1.ops(b, R, b_mh, b_m1, a_merged));
+@@ -616,11 +668,12 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
+         int64_t nfull = 0;
+         for (int64_t l = 0; l < depth; ++l) nfull += full[(size_t)l];
+         rad_note(b, "vision tower: %lld blocks of %lld (%lld heads x %lld), ff %lld, patch %lld x "
+-                    "%lld x %lld, merge %lld, windows of %lld patches (%lld full attention); "
++                    "%lld x %lld, merge %lld%s, windows of %lld patches (%lld full attention); "
+                     "%lld patches a pass -> %lld rows of %lld",
+                  (long long)depth, (long long)width, (long long)heads, (long long)head_dim,
+                  (long long)ff, (long long)temporal, (long long)patch, (long long)patch,
+-                 (long long)merge, (long long)side, (long long)nfull, (long long)P, (long long)R,
++                 (long long)merge, video_pool > 1 ? " (video compression 4x)" : "",
++                 (long long)side, (long long)nfull, (long long)P, (long long)R,
+                  (long long)n_embd);
+     }
+     on = true;
+@@ -662,8 +715,17 @@ inline void muse_tap(RadCtx* c, const char* tag, rad_buf b, int64_t rows, int64_
+ 
+ inline void MuseTower::step(RadCtx* c, const RadBatch* batch) const {
+     const int64_t Pn = batch->enc_n_patch, S = batch->enc_n_seg;
+-    const int64_t mm = merge * merge, Rn = Pn / mm;
+-    if (!on || Pn <= 0 || Pn > P || Pn % mm || S <= 0 || !batch->enc_coord || !batch->enc_cu ||
++    const int64_t mm = merge * merge;
++    const bool is_vid = (batch->enc & RAD_MM_VIDEO) != 0;
++    const bool is_img = (batch->enc & RAD_MM_IMAGE) != 0;
++    if (video_pool > 1 && is_vid && is_img) {
++        rad_step_fail(c, "a compressed-video vision tower cannot mix images and video in one pass");
++        return;
++    }
++    const bool vpool = video_pool > 1 && is_vid;
++    const int64_t out_div = vpool ? (mm * video_compression) : mm;
++    const int64_t Rn = Pn / out_div;
++    if (!on || Pn <= 0 || Pn > P || Pn % out_div || S <= 0 || !batch->enc_coord || !batch->enc_cu ||
+         !batch->enc_seg_h || !batch->enc_seg_w || !batch->enc_pixels) {
+         rad_step_fail(c, "an encoder pass this program's vision tower cannot serve: no tower, or "
+                          "more patches than it was declared for, or not whole merged rows");
+@@ -678,6 +740,42 @@ inline void MuseTower::step(RadCtx* c, const RadBatch* batch) const {
+         rad_step_fail(c, "an encoder pass whose window count exceeds the tower's declared rows");
+         return;
+     }
++    const int64_t P_pool = Pn / mm;
++    const int64_t R_decl = P / mm;
++    if (vpool) {
++        /* Validate compressed-video segment grids and prepare pooled coordinates upfront before
++         * issuing any GPU ops, so an invalid batch fails cleanly with zero ops issued. Each rank
++         * owns its own MuseTower slot and Engine::run_encodes syncs all rank streams at pass end,
++         * so reusing host_vcrd across passes is race-free. */
++        const int64_t div_side = merge * video_pool;
++        if ((int64_t)host_vcrd.size() != 4 * R_decl) host_vcrd.resize((size_t)(4 * R_decl));
++        std::fill(host_vcrd.begin(), host_vcrd.end(), 0);
++        int64_t at = 0;
++        for (int64_t s = 0; s < S; ++s) {
++            const int64_t sh = batch->enc_seg_h[s], sw = batch->enc_seg_w[s];
++            if (sh <= 0 || sw <= 0 || sh % div_side || sw % div_side) {
++                rad_step_fail(c, "a compressed video segment's grid is not divisible by "
++                                 "merge * pool_factor");
++                return;
++            }
++            const int64_t ph = sh / video_pool, pw = sw / video_pool;
++            if (ph > (P_pool - at) / pw) {
++                rad_step_fail(c, "the compressed video segments exceed the pass's pooled patches");
++                return;
++            }
++            for (int64_t r = 0; r < ph; ++r)
++                for (int64_t col = 0; col < pw; ++col, ++at) {
++                    host_vcrd[(size_t)(0 * R_decl + at)] = (int32_t)r;
++                    host_vcrd[(size_t)(1 * R_decl + at)] = (int32_t)col;
++                    host_vcrd[(size_t)(2 * R_decl + at)] = (int32_t)ph;
++                    host_vcrd[(size_t)(3 * R_decl + at)] = (int32_t)pw;
++                }
++        }
++        if (at != P_pool) {
++            rad_step_fail(c, "the compressed video segments do not cover the pass's pooled patches");
++            return;
++        }
++    }
+     /* Patches, coordinates (planes 0-3: row, column, segment height, segment width, in patches)
+      * and the frame boundaries, staged by the core. The full layers read the frame boundaries
+      * unchanged: the window permutation is within frames, so the boundaries among permuted rows
+@@ -716,10 +814,30 @@ inline void MuseTower::step(RadCtx* c, const RadBatch* batch) const {
+     }
+     RAD_ISSUE_N(c, op_ginv, Pn, brows(b_p, Pn), brows(b_inv, Pn), brows(b_x, Pn));
+     muse_tap(c, "v.ginv", b_x, Pn, width);
+-    /* ln_post over the P patches, then the reference's pixel_shuffle into merged rows. */
++    /* ln_post over the P patches, then (for compressed video) 2x2 spatial average pooling,
++     * then the reference's pixel_shuffle into merged rows. */
+     RAD_ISSUE_N(c, op_lpost, Pn, brows(b_x, Pn), RAD_W(lw_post), RAD_W(lb_post), brows(b_x, Pn));
+     muse_tap(c, "v.lnpost", b_x, Pn, width);
+-    RAD_ISSUE_N(c, op_merge, Pn, brows(b_x, Pn), crd, brows(b_mh, Rn));
++    if (!vpool) {
++        RAD_ISSUE_N(c, op_merge, Pn, brows(b_x, Pn), crd, brows(b_mh, Rn));
++    } else {
++        RAD_ISSUE_N(c, op_merge, Pn, brows(b_x, Pn), crd, brows(b_mh, P_pool));
++        RAD_ISSUE_N(c, op_vpool, P_pool, brows(b_mh, P_pool), brows(b_h, P_pool));
++        muse_tap(c, "v.vpool", b_h, P_pool, width);
++        /* Stage b_vcrd after op_merge/op_vpool: b_vcrd is only read by op_vmerge, so the arena
++         * planner may alias it with v.x (whose lifetime ended at op_merge). */
++        void* p_vcrd = rad_buf_ptr(c, b_vcrd);
++        if (!p_vcrd || rad_memcpy_async(p_vcrd, host_vcrd.data(),
++                                        (int64_t)(host_vcrd.size() * sizeof(int32_t)),
++                                        rad_stream(c)) < 0) {
++            rad_step_fail(c, "failed to stage pooled coordinates for compressed video");
++            return;
++        }
++        RadOperand vcrd = RAD_B(b_vcrd);
++        vcrd.rows = 4;
++        vcrd.cols = P_pool;
++        RAD_ISSUE_N(c, op_vmerge, P_pool, brows(b_h, P_pool), vcrd, brows(b_mh, Rn));
++    }
+     muse_tap(c, "v.merge", b_mh, Rn, mm * width);
+     a1.step(c, Rn);
+     muse_tap(c, "v.fc1", b_m1, Rn, proj_ff);
+diff --git a/core/engine_mm.cpp b/core/engine_mm.cpp
+index b122633b..9668a906 100644
+--- a/core/engine_mm.cpp
++++ b/core/engine_mm.cpp
+@@ -112,7 +112,8 @@ int Engine::run_encodes() {
+     }
+     if (!first_unencoded) return RAD_OK;
+ 
+-    const bool audio = first_unencoded->kind == mm::Kind::Audio;
++    const mm::Kind pass_kind = first_unencoded->kind;
++    const bool audio = pass_kind == mm::Kind::Audio;
+     const RadEncoderDecl& enc = audio ? prog.audio_encoder : prog.encoder;
+     const std::string& enc_name = audio ? prog.audio_encoder_name : prog.encoder_name;
+     if (enc.modalities == 0) {
+@@ -148,7 +149,7 @@ int Engine::run_encodes() {
+     for (auto& ip : items) {
+         mm::Item& it = *ip;
+         if (it.cancelled.load(std::memory_order_acquire) ||
+-            it.encoded || (it.kind == mm::Kind::Audio) != audio) continue;
++            it.encoded || it.kind != pass_kind) continue;
+         if (it.seg_done == 0 && it.embd.empty()) {
+             if (it.n_rows() < 0 || enc.n_embd <= 0 || enc.n_aux < 0 ||
+                 enc.n_aux > RAD_ENCODER_MAX_AUX ||
+diff --git a/core/mm/processor.cpp b/core/mm/processor.cpp
+index 3f19971d..42323eff 100644
+--- a/core/mm/processor.cpp
++++ b/core/mm/processor.cpp
+@@ -480,14 +480,30 @@ int VisionConfig::from_meta(const RadModelMeta& m, std::string* why) {
+         tok_video_start = (int32_t)rad_meta_geti(&m, "video_start_token_id", -1);
+         tok_video_end   = (int32_t)rad_meta_geti(&m, "video_end_token_id", -1);
+         tok_video_sep   = (int32_t)rad_meta_geti(&m, "video_frame_separator_token_id", -1);
++        const int64_t vcr = meta_geti_any(m, {
++            "vision_config.video_compression_ratio",
++            "processor.video_processor.video_compression_ratio" }, 1);
++        if (vcr < 1)
++            return fail(RAD_E_INVAL, "vision_config.video_compression_ratio must be a positive "
++                        "perfect square");
++        int64_t vp = (int64_t)std::sqrt((double)vcr);
++        while (vp > 0 && vp > vcr / vp) --vp;
++        while (vp + 1 <= vcr / (vp + 1)) ++vp;
++        if (vp < 1 || vcr % vp != 0 || vcr / vp != vp)
++            return fail(RAD_E_INVAL, "vision_config.video_compression_ratio must be a positive "
++                        "perfect square");
++        if (vcr != 1 && vcr != 4)
++            return fail(RAD_E_UNSUPPORTED, "museglimmer serves video_compression_ratio 1 or 4");
++        video_compression_ratio = (int32_t)vcr;
+         max_image_tokens = (int32_t)rad_meta_geti(&m, "processor.image_processor.max_image_tokens", 4096);
+         max_frame_rows   = (int32_t)rad_meta_geti(&m, "processor.video_processor.max_video_frame_tokens", 144);
+         max_frames       = (int32_t)rad_meta_geti(&m, "processor.video_processor.num_frames", 96);
+         fps              = rad_meta_getf(&m, "processor.video_processor.fps", 2.0);
+         min_frames       = temporal;
+         const int64_t f2 = (int64_t)factor() * factor();
++        const int64_t vf2 = (int64_t)video_factor() * video_factor();
+         set_bands(f2, std::max<int64_t>(f2, (int64_t)std::max(1, max_image_tokens) * f2),
+-                  f2, std::max<int64_t>(f2, (int64_t)std::max(1, max_frame_rows) * f2));
++                  vf2, std::max<int64_t>(vf2, (int64_t)std::max(1, max_frame_rows) * vf2));
+         return finish(spec->check_label,
+                       (max_image_tokens < 1 || max_frame_rows < 1)
+                       ? "max_image_tokens and max_video_frame_tokens must be positive" : "");
+@@ -599,6 +615,15 @@ int VisionConfig::check(std::string* why) const {
+         if (!(max_pixels_tolerance > 0.0) || max_segment_patches <= 0)
+             return no("max_pixels_tolerance and max_num_patches must be positive");
+     }
++    if (family == Family::MuseGlimmer) {
++        const int32_t vp = video_pool_factor();
++        if (video_compression_ratio < 1 || (int64_t)vp * vp != video_compression_ratio)
++            return no("vision_config.video_compression_ratio must be a positive perfect square");
++        if (video_compression_ratio != 1 && video_compression_ratio != 4)
++            return no("museglimmer serves video_compression_ratio 1 or 4");
++        if (max_image_tokens < 1 || max_frame_rows < 1)
++            return no("max_image_tokens and max_video_frame_tokens must be positive");
++    }
+     if (family == Family::UnlimitedOcr) {
+         if (patch <= 0 || downsample <= 0 || merge != downsample)
+             return no("the tower's geometry (patch_size " + std::to_string(patch) +
+@@ -1867,14 +1892,25 @@ int Processor::init(const VisionConfig& cfg,
+                 cfg_.tok_video_end < 0 || cfg_.tok_video_sep < 0)
+                 return RAD_E_NOTFOUND;
+         }
++        const int32_t vp = cfg_.video_pool_factor();
++        if (cfg_.video_compression_ratio < 1 ||
++            (int64_t)vp * vp != cfg_.video_compression_ratio)
++            return RAD_E_INVAL;
++        if (cfg_.video_compression_ratio != 1 && cfg_.video_compression_ratio != 4)
++            return RAD_E_UNSUPPORTED;
+         const int64_t pass_tok = cfg.max_patches / ((int64_t)cfg.merge * cfg.merge);
+-        if (pass_tok < 1 || (int64_t)cfg_.max_frame_rows * cfg.merge * cfg.merge > cfg.max_patches)
++        const int64_t v_per_row =
++            (int64_t)cfg.merge * cfg.merge * cfg_.video_compression_ratio;
++        const int64_t pass_vtok = cfg.max_patches / v_per_row;
++        if (pass_tok < 1 || pass_vtok < 1 || cfg_.max_image_tokens < 1 ||
++            cfg_.max_frame_rows < 1 ||
++            (int64_t)cfg_.max_frame_rows * v_per_row > cfg.max_patches)
+             return RAD_E_INVAL;
+         if (cfg_.max_image_tokens > pass_tok) cfg_.max_image_tokens = (int32_t)pass_tok;
+         if (cfg_.max_video_patches <= 0)
+             cfg_.max_video_patches =
+                 (int64_t)((cfg.max_frames + cfg.temporal - 1) / cfg.temporal) *
+-                (int64_t)cfg_.max_frame_rows * cfg.merge * cfg.merge;
++                (int64_t)cfg_.max_frame_rows * v_per_row;
+         encode_text_ = std::move(encode_text);
+         return RAD_OK;
+     }
+@@ -2928,9 +2964,15 @@ int Processor::video_muse(const Video& v, std::shared_ptr<Item>* out, std::strin
+     std::vector<int64_t> idx;
+     RAD_TRY(pad_video_frames(v, c.temporal, &frames, &idx, why));
+     int64_t h = 0, w = 0;
+-    RAD_TRY(muse_size(v.frames[0].h, v.frames[0].w, c.factor(), c.max_frame_rows, &h, &w, why));
++    RAD_TRY(muse_size(v.frames[0].h, v.frames[0].w, c.video_factor(), c.max_frame_rows, &h, &w, why));
+     auto it = make_grid_item(c, Kind::Video, (int32_t)(frames.size() / (size_t)c.temporal),
+                              (int32_t)(h / c.patch), (int32_t)(w / c.patch));
++    if (c.video_compression_ratio > 1) {
++        const int32_t vm = c.merge * c.video_pool_factor();
++        it->rows_h   = it->grid_h / vm;
++        it->rows_w   = it->grid_w / vm;
++        it->seg_rows = it->rows_h * it->rows_w;
++    }
+     if (const int st = check_video_patches(c, (int64_t)it->grid_h * it->grid_w, *it, why);
+         st != RAD_OK)
+         return st;
+diff --git a/core/mm/processor.h b/core/mm/processor.h
+index fd434c33..ea6102f2 100644
+--- a/core/mm/processor.h
++++ b/core/mm/processor.h
+@@ -159,8 +159,11 @@ struct VisionConfig {
+     /* MuseGlimmer: the video run's own markers, <vid_start>, <vid_end> and the groups'
+      * <|vid_frame_separator|> (a picture shares tok_start and tok_end). A container that numbers
+      * them (`video_start_token_id`, `video_end_token_id`, `video_frame_separator_token_id`)
+-     * wins; otherwise the vocabulary resolves the spellings at Processor::init. */
++     * wins; otherwise the vocabulary resolves the spellings at Processor::init.
++     * `video_compression_ratio` is 1 on Muse Glimmer 1.0 and 4 on 1.5 (2x2 spatial average
++     * pooling before pixel shuffle on video frames only). */
+     int32_t tok_video_start = -1, tok_video_end = -1, tok_video_sep = -1;
++    int32_t video_compression_ratio = 1;
+     /* Lfm2: the tiling (see Family). `max_segment_patches` is the tower's longest segment. */
+     int32_t min_tiles = 0, max_tiles = 0, tile = 0;
+     bool    use_thumbnail = false;
+@@ -216,6 +219,14 @@ struct VisionConfig {
+         return d;
+     }
+     int32_t factor() const { return patch * merge; }
++    int32_t video_pool_factor() const {
++        if (video_compression_ratio <= 1) return 1;
++        if (video_compression_ratio == 4) return 2;
++        int64_t r = 1;
++        while ((r + 1) * (r + 1) <= (int64_t)video_compression_ratio) ++r;
++        return (int32_t)r;
++    }
++    int32_t video_factor() const { return patch * merge * video_pool_factor(); }
+ 
+     /* Read from the container; refuses one with no vision tower. Processor-only keys the
+      * container omits take the family's defaults. */
+diff --git a/core/sched/batch.cpp b/core/sched/batch.cpp
+index 0076ae90..218e9d9b 100644
+--- a/core/sched/batch.cpp
++++ b/core/sched/batch.cpp
+@@ -1854,6 +1854,18 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
+             return nullptr;
+         }
+     }
++    uint32_t pass_mod = 0;
++    for (const EncoderPart& p : parts) {
++        if (p.item->kind == mm::Kind::Image)      pass_mod |= RAD_MM_IMAGE;
++        else if (p.item->kind == mm::Kind::Video) pass_mod |= RAD_MM_VIDEO;
++        else if (p.item->kind == mm::Kind::Audio) pass_mod |= RAD_MM_AUDIO;
++    }
++    if (pass_mod & ~enc.modalities) {
++        RAD_ERR("encoder pass: item modality 0x%x is not served by encoder (0x%x)",
++                pass_mod, enc.modalities);
++        return nullptr;
++    }
++    const uint32_t enc_mod = pass_mod ? pass_mod : enc.modalities;
+     Out& o = out_[out_next_];
+     /* An encoder pass runs no sequence's KV. */
+     o.has_seqs = false;
+@@ -1865,7 +1877,7 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
+         B.step = step;
+         B.n_kv_groups = (int)o.kv[r].size();
+         B.kv = o.kv[r].data();
+-        B.enc = (int32_t)enc.modalities;
++        B.enc = (int32_t)enc_mod;
+         B.enc_n_patch = n_patch;
+         B.enc_pixels = enc_pix_dev_[r];
+         B.enc_coord = static_cast<const int32_t*>(enc_coord_dev_[r]);
+diff --git a/core/text/chatparse.cpp b/core/text/chatparse.cpp
+index 38aef90e..7e7985f1 100644
+--- a/core/text/chatparse.cpp
++++ b/core/text/chatparse.cpp
+@@ -1186,8 +1186,13 @@ size_t ReplyParser::hold_bound() const {
+                             std::max({ F.cc_core.size(), F.section_close_core.size(), next_call }));
+     }
+     const size_t think_hold_cap = impl_->defer ? (size_t(32) << 10) : 0;
++    const size_t muse_hold_cap =
++        !impl_->pure && impl_->opt.extract_reasoning &&
++                F.f.reasoning_open == "to=self<|message|>" &&
++                F.f.content_open == "to=user<|message|>"
++            ? size_t(192) : 0;
+     return F.longest + frame + std::max(term, kFenceOpen.size()) + ValueOut::kHead + 1 +
+-           3 * 3 + ValueOut::kScalar + look + think_hold_cap;
++           3 * 3 + ValueOut::kScalar + look + think_hold_cap + muse_hold_cap;
+ }
+ 
+ bool ReplyParser::holds_calls_in_reasoning() const { return impl_->defer; }
+@@ -1436,6 +1441,7 @@ struct ReplyStream::Impl {
+         st = P.pure ? St::Text : St::LeadWs;
+         think_hold_on = P.calls && !F.f.reasoning_breaks.empty();
+         harmony_init();
++        muse_init();
+         frame_init();
+         if (P.anywhere) {
+             text_dfa = P.calls ? &F.text_think : &F.think_only;
+@@ -4454,6 +4460,378 @@ struct ReplyStream::Impl {
+         publish(1, true);
+         publish(2, true);
+     }
++
++    /* ------------------------------------------------------------ Muse Glimmer channels
++     *
++     * Muse Glimmer 1.0 and 1.5 are channel-framed after `<|start|>assistant`:
++     *   [ws]to=self<|message|>...      -> reasoning (ATEM tags quoted here are plain text)
++     *   [ws]to=user<|message|>...      -> user-visible content
++     *   [ws]to=commentary<|message|>...-> user-visible commentary content
++     *   [ws]to=<TOOL><|message|>...    -> ATEM `<atem:function_calls>...</atem:function_calls>`
++     *                                     handed off to the inner call parser (section_active)
++     * Subsequent channel transitions begin with `<|eom|>[<|start|>assistant][ws]to=<NAME><|message|>`
++     * or `<|start|>assistant[ws]to=<NAME><|message|>` (the documented defect where `<|eom|>` is
++     * omitted). Channel boundaries are ignored inside an active ATEM section so tool parameters
++     * may quote channel headers verbatim. Replies that do not start with a channel header fall
++     * back to plain content via the inner parser. */
++    enum class MSt : uint8_t { Start, Body };
++    enum class MCh : uint8_t { Self, Content, Tool, Plain };
++    bool        muse_on = false;
++    bool        muse_sec_ws = false;
++    MSt         mst = MSt::Start;
++    MCh         mch = MCh::Plain;
++    size_t      muse_pos = 0;
++    std::string mhold;
++
++    void muse_init() {
++        muse_on = !P.pure && P.opt.extract_reasoning &&
++                  F.f.reasoning_open == "to=self<|message|>" &&
++                  F.f.content_open == "to=user<|message|>";
++        if (!muse_on) return;
++        think_hold_on = false;
++        st = P.opt.response_format ? after_think() : St::Text;
++        muse_sec_ws = false;
++        mst = MSt::Start;
++        mch = MCh::Plain;
++        muse_pos = 0;
++        mhold.clear();
++    }
++
++    static bool muse_name_byte(unsigned char c) {
++        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
++               c == '_' || c == '.' || c == '-' || c == ':' || c == '/';
++    }
++
++    static bool muse_recip_prefix_ok(std::string_view name, bool allow_any) {
++        if (allow_any) return true;
++        for (std::string_view k : { std::string_view("self"), std::string_view("user"),
++                                    std::string_view("commentary") })
++            if (name.size() <= k.size() && k.compare(0, name.size(), name) == 0) return true;
++        return false;
++    }
++
++    static bool muse_recip_ok(std::string_view name, bool allow_any) {
++        if (allow_any) return !name.empty();
++        return name == "self" || name == "user" || name == "commentary";
++    }
++
++    /* Match a Muse channel header at `s[pos]`:
++     *   with_prefix=true:  `<|eom|>[<|start|>assistant][ws]to=<NAME><|message|>`
++     *                      or `<|start|>assistant[ws]to=<NAME><|message|>`
++     *   with_prefix=false: `to=<NAME><|message|>`
++     * Returns 1 on complete match (`*end` past `<|message|>`, `*recip` = `<NAME>`),
++     * 0 on a valid partial prefix reaching `s.size()`, -1 on mismatch. */
++    static int match_muse_header(std::string_view s, size_t pos, bool with_prefix, bool allow_any,
++                                 size_t* end, std::string_view* recip) {
++        static constexpr std::string_view kEom   = "<|eom|>";
++        static constexpr std::string_view kStart = "<|start|>assistant";
++        static constexpr std::string_view kTo    = "to=";
++        static constexpr std::string_view kMsg   = "<|message|>";
++        constexpr size_t kMaxRecip = 128;
++        constexpr size_t kMaxHeaderWs = 8;
++
++        auto lit = [&](size_t& k, std::string_view w) -> int {
++            const size_t rem = s.size() - k;
++            if (rem < w.size()) return s.compare(k, rem, w, 0, rem) == 0 ? 0 : -1;
++            if (s.compare(k, w.size(), w) != 0) return -1;
++            k += w.size();
++            return 1;
++        };
++
++        size_t k = pos;
++        if (with_prefix) {
++            const int e = lit(k, kEom);
++            if (e == 0) return 0;
++            const bool had_eom = (e == 1);
++            const int st_r = lit(k, kStart);
++            if (st_r == 0) return 0;
++            if (!had_eom && st_r < 0) return -1;
++            size_t ws_n = 0;
++            while (k < s.size() && is_ws((unsigned char)s[k])) {
++                if (++ws_n > kMaxHeaderWs) return -1;
++                ++k;
++            }
++            if (k == s.size()) return 0;
++        }
++        const int t = lit(k, kTo);
++        if (t <= 0) return t;
++        const size_t name_start = k;
++        while (k < s.size() && muse_name_byte((unsigned char)s[k])) {
++            if (k - name_start >= kMaxRecip) return -1;
++            ++k;
++        }
++        const std::string_view name = s.substr(name_start, k - name_start);
++        if (k == s.size()) return muse_recip_prefix_ok(name, allow_any) ? 0 : -1;
++        if (!muse_recip_ok(name, allow_any)) return -1;
++        const int m = lit(k, kMsg);
++        if (m <= 0) return m;
++        if (end) *end = k;
++        if (recip) *recip = name;
++        return 1;
++    }
++
++    void muse_set_channel(std::string_view recip) {
++        if (recip == "self") mch = MCh::Self;
++        else if (recip == "user" || recip == "commentary") mch = MCh::Content;
++        else mch = MCh::Tool;
++    }
++
++    void muse_emit_reasoning(const char* p, size_t n) {
++        if (n == 0) return;
++        touch(0);
++        if (think_text) { msg.reasoning.append(p, n); return; }
++        for (size_t i = 0; i < n; ++i)
++            if (!is_blank((unsigned char)p[i])) { think_text = true; break; }
++        think_pend.append(p, n);
++        if (think_text) { msg.reasoning += think_pend; think_pend.clear(); }
++    }
++
++    void muse_emit_content(const char* p, size_t n, size_t at) {
++        if (n == 0) return;
++        if (P.opt.response_format) {
++            run(std::string_view(p, n), at);
++            return;
++        }
++        touch(1);
++        content.add(p, n, msg.content);
++    }
++
++    /* Feed `in` to the inner ATEM parser while `section_active` holds, stopping at the exact
++     * byte `</atem:function_calls>` closes the section so subsequent channel headers return
++     * to the Muse router untouched. Returns the bytes consumed directly from `in` (or `in.size()`
++     * with `*extra` populated if a refeed closed the section with unconsumed refeed tail). */
++    size_t muse_feed_atem(std::string_view in, size_t at, size_t* next_pos, std::string* extra) {
++        const char* const root_end = in.data() + in.size();
++        stack.push_back({ in.data(), in.size(), at });
++        while (!stack.empty() && section_active) {
++            Seg s = stack.back();
++            stack.pop_back();
++            seg_p = s.p;
++            seg_at = s.at;
++            const char* p = s.p;
++            const char* e = s.p + s.n;
++            while (p < e && section_active) {
++                if (muse_sec_ws) {
++                    if (is_ws((unsigned char)*p)) { ++p; continue; }
++                    muse_sec_ws = false;
++                }
++                p = step(p, e);
++                if (!refeed.empty()) {
++                    const size_t now = here(p);
++                    if (p < e) stack.push_back({ p, (size_t)(e - p), now });
++                    owned.push_back(std::move(refeed));
++                    refeed.clear();
++                    const size_t n = owned.back().size();
++                    stack.push_back({ owned.back().data(), n, now >= n ? now - n : 0 });
++                    break;
++                }
++            }
++            if (!section_active && p < e) stack.push_back({ p, (size_t)(e - p), here(p) });
++        }
++        extra->clear();
++        size_t consumed = in.size();
++        if (stack.empty()) {
++            *next_pos = at + in.size();
++        } else if (stack.size() == 1 && stack[0].p >= in.data() &&
++                   stack[0].p + stack[0].n == root_end) {
++            consumed = (size_t)(stack[0].p - in.data());
++            *next_pos = stack[0].at;
++        } else {
++            *next_pos = stack.back().at;
++            while (!stack.empty()) {
++                const Seg s = stack.back();
++                stack.pop_back();
++                extra->append(s.p, s.n);
++            }
++        }
++        stack.clear();
++        owned.clear();
++        return consumed;
++    }
++
++    size_t muse_section_open_partial(std::string_view s) const {
++        const std::string& so = F.section_open_core;
++        if (so.empty()) return s.size();
++        const size_t max_k = std::min(s.size(), so.size() - 1);
++        for (size_t k = max_k; k > 0; --k)
++            if (s.compare(s.size() - k, k, so, 0, k) == 0) return s.size() - k;
++        return s.size();
++    }
++
++    void muse_drain(bool final_feed) {
++        size_t off = 0;
++        size_t cached_so = 0;
++        bool   have_so = false;
++        auto finish_drain = [&] {
++            if (off >= mhold.size()) mhold.clear();
++            else if (off > 0) mhold.erase(0, off);
++        };
++        while (off < mhold.size()) {
++            const std::string_view sv = std::string_view(mhold).substr(off);
++            if (mst == MSt::Start) {
++                size_t end = 0;
++                std::string_view recip;
++                const int r = match_muse_header(sv, 0, /*with_prefix=*/false, P.calls,
++                                                &end, &recip);
++                if (r == 1) {
++                    muse_set_channel(recip);
++                    muse_pos += end;
++                    off += end;
++                    mst = MSt::Body;
++                    continue;
++                }
++                if (r == 0 && !final_feed) { finish_drain(); return; }
++                mst = MSt::Body;
++                mch = MCh::Plain;
++                continue;
++            }
++            if (mch == MCh::Plain) {
++                const std::string chunk(sv);
++                mhold.clear();
++                run(chunk, muse_pos);
++                muse_pos += chunk.size();
++                return;
++            }
++            if (mch == MCh::Self || mch == MCh::Content) {
++                auto emit = [&](const char* p, size_t n) {
++                    if (mch == MCh::Self) muse_emit_reasoning(p, n);
++                    else muse_emit_content(p, n, muse_pos);
++                };
++                size_t scan_from = 0;
++                bool switched = false;
++                while (scan_from < sv.size()) {
++                    const size_t q = sv.find('<', scan_from);
++                    if (q == std::string::npos) break;
++                    size_t end = 0;
++                    std::string_view recip;
++                    const int r = match_muse_header(sv, q, /*with_prefix=*/true, P.calls,
++                                                    &end, &recip);
++                    if (r == 1) {
++                        emit(sv.data(), q);
++                        muse_set_channel(recip);
++                        muse_pos += end;
++                        off += end;
++                        switched = true;
++                        break;
++                    }
++                    if (r == 0) {
++                        if (!final_feed) {
++                            emit(sv.data(), q);
++                            muse_pos += q;
++                            off += q;
++                            finish_drain();
++                            return;
++                        }
++                        break;
++                    }
++                    scan_from = q + 1;
++                }
++                if (switched) continue;
++                emit(sv.data(), sv.size());
++                muse_pos += sv.size();
++                mhold.clear();
++                return;
++            }
++            /* MCh::Tool */
++            if (section_active) {
++                size_t next_pos = muse_pos;
++                std::string extra;
++                const size_t consumed = muse_feed_atem(sv, muse_pos, &next_pos, &extra);
++                muse_pos = next_pos;
++                if (!extra.empty()) {
++                    mhold = std::move(extra);
++                    off = 0;
++                    have_so = false;
++                    continue;
++                }
++                off += consumed;
++                if (off < mhold.size()) continue;
++                mhold.clear();
++                return;
++            }
++            size_t so = std::string::npos;
++            if (!F.section_open_core.empty()) {
++                if (!have_so || (cached_so != std::string::npos && cached_so < off)) {
++                    cached_so = mhold.find(F.section_open_core, off);
++                    have_so = true;
++                }
++                if (cached_so != std::string::npos) so = cached_so - off;
++            }
++            size_t ch = std::string::npos, ch_end = 0;
++            std::string_view ch_recip;
++            size_t partial_ch = sv.size();
++            for (size_t q = sv.find('<'); q != std::string::npos; q = sv.find('<', q + 1)) {
++                if (so != std::string::npos && q >= so) break;
++                size_t end = 0;
++                std::string_view recip;
++                const int r = match_muse_header(sv, q, /*with_prefix=*/true, P.calls,
++                                                &end, &recip);
++                if (r == 1) { ch = q; ch_end = end; ch_recip = recip; break; }
++                if (r == 0 && partial_ch == sv.size()) partial_ch = q;
++            }
++            if (so != std::string::npos && (ch == std::string::npos || so < ch)) {
++                const size_t skip = so + F.section_open_core.size();
++                muse_pos += skip;
++                off += skip;
++                open_section();
++                muse_sec_ws = true;
++                st = St::Text;
++                ds = 0;
++                hold.clear();
++                continue;
++            }
++            if (ch != std::string::npos) {
++                muse_set_channel(ch_recip);
++                muse_pos += ch_end;
++                off += ch_end;
++                continue;
++            }
++            if (final_feed) {
++                muse_pos += sv.size();
++                mhold.clear();
++                return;
++            }
++            const size_t keep_from = std::min(partial_ch, muse_section_open_partial(sv));
++            muse_pos += keep_from;
++            off += keep_from;
++            finish_drain();
++            return;
++        }
++        finish_drain();
++    }
++
++    void muse_feed(std::string_view bytes) {
++        const char* p = bytes.data();
++        const char* const e = p + bytes.size();
++        if (mst == MSt::Start && mhold.empty()) {
++            while (p < e && is_ws((unsigned char)*p)) { ++p; ++muse_pos; }
++        }
++        if (p < e) {
++            if (mst == MSt::Body && mch == MCh::Plain) {
++                const size_t n = (size_t)(e - p);
++                run(std::string_view(p, n), muse_pos);
++                muse_pos += n;
++            } else {
++                mhold.append(p, (size_t)(e - p));
++                muse_drain(/*final_feed=*/false);
++            }
++        }
++        fed += bytes.size();
++    }
++
++    void muse_finish() {
++        muse_drain(/*final_feed=*/true);
++        if (section_active || mch == MCh::Plain || P.opt.response_format) {
++            finish_all();
++            return;
++        }
++        if (!think_text) think_pend.clear();
++        content.finish(msg.content);
++        if (cur >= 0) publish(cur, true);
++        publish(0, true);
++        publish(1, true);
++        publish(2, true);
++    }
+ };
+ 
+ ReplyStream::ReplyStream() = default;
+@@ -4472,6 +4850,7 @@ void ReplyStream::feed(std::string_view bytes, std::vector<ReplyEvent>* out) {
+     m.feed_tail();
+     if (!bytes.empty()) {
+         if (m.harmony_on) m.harmony_feed(bytes);
++        else if (m.muse_on) m.muse_feed(bytes);
+         else if (m.fr_on) m.frame_feed(bytes);
+         else m.feed(bytes);
+     }
+@@ -4485,6 +4864,8 @@ void ReplyStream::finish(std::vector<ReplyEvent>* out) {
+     m.out = out;
+     if (m.harmony_on) {
+         m.harmony_finish();
++    } else if (m.muse_on) {
++        m.muse_finish();
+     } else {
+         m.feed_tail();
+         if (m.fr_on) m.frame_finish();
+@@ -4523,7 +4904,7 @@ ReplyHeld ReplyStream::held() const {
+                   (m.msg.calls.empty() || m.msg.calls.back().arguments.size() <= m.sent_a
+                        ? 0
+                        : m.msg.calls.back().arguments.size() - m.sent_a) +
+-                  m.srun.size() + m.qtail.size() + m.hhold.size() +
++                  m.srun.size() + m.qtail.size() + m.hhold.size() + m.mhold.size() +
+                   (m.st == St::ValClose ? m.value_suffix().size() + m.vtail.size() : 0) +
+                   (m.fr == ReplyStream::Impl::Fr::Scan || m.fr == ReplyStream::Impl::Fr::Head
+                        ? m.fh.size() : 0);
+diff --git a/tests/chat_test.cpp b/tests/chat_test.cpp
+index 93e79a9f..9e664f62 100644
+--- a/tests/chat_test.cpp
++++ b/tests/chat_test.cpp
+@@ -220,6 +220,35 @@ TEST(a_concatenated_string_equals_its_text) {
+     CHECK(p.prompt.find("eq eq 1 in") != std::string::npos);
+ }
+ 
++/* Jinja2 tests may take an unparenthesized single argument (`d is not sameas false`, `x is eq 3`),
++ * and `sameas` follows Python `is` identity (booleans and None match by singleton identity, never
++ * equal-valued integers such as `0 is sameas false`). */
++TEST(sameas_and_unparenthesized_tests_follow_jinja2_semantics) {
++    ChatTemplate t;
++    REQUIRE(t.load(
++        "{% set f = false %}{% set t0 = true %}{% set z = 0 %}{% set n = none %}{% set o = {'defer_loading': false} %}"
++        "{{ '1' if f is sameas false else '0' }}"
++        "{{ '1' if f is not sameas false else '0' }}"
++        "{{ '1' if z is sameas false else '0' }}"
++        "{{ '1' if z is not sameas false else '0' }}"
++        "{{ '1' if n is sameas false else '0' }}"
++        "{{ '1' if n is sameas none else '0' }}"
++        "{{ '1' if t0 is sameas true else '0' }}"
++        "{{ '1' if undef_var is sameas false else '0' }}"
++        "{{ '1' if o.defer_loading is sameas false else '0' }}"
++        "{{ '1' if o.missing is sameas false else '0' }}"
++        "{{ '1' if 3 is eq 3 and 2 is not eq 3 else '0' }}"
++        "{{ '1' if f is defined and n is none else '0' }}"
++        "{{ '1' if f is sameas(false) and f is not sameas(true) else '0' }}"
++        "{{ '1' if f is sameas o.defer_loading and 2 is in [1, 2] and (0 - 1) is eq(0 - 1) else '0' }}"
++        "{% for m in messages %}{% endfor %}",
++        "", "") >= 0);
++    ChatPrompt p;
++    json msgs = json::array({ { { "role", "user" }, { "content", "hi" } } });
++    CHECK(t.apply(msgs, json(), ChatOptions(), &p) >= 0);
++    CHECK_EQ(p.prompt, std::string("10010110101111"));
++}
++
+ /* Inkling 2's template writes a block per content part, and a picture has its own; the chat layer
+  * joins a message's parts around the media marker, so the marker lands inside a text block. The
+  * render cuts it out into a block of its own, the text on each side keeping one (llama.cpp's
+diff --git a/tests/chatparse_test.cpp b/tests/chatparse_test.cpp
+index 361d0c1d..c867c0e3 100644
+--- a/tests/chatparse_test.cpp
++++ b/tests/chatparse_test.cpp
+@@ -3500,6 +3500,447 @@ TEST(a_muse_tool_call_after_reasoning_is_unchanged) {
+     if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
+ }
+ 
++/* Muse Glimmer 1.5 parallel tool calls, direct tool calls without reasoning, and commentary
++ * channels: channel headers never leak into content, one-shot or streamed at any cut. */
++TEST(muse_15_parallel_calls_direct_calls_and_commentary_strip_channel_headers) {
++    const auto rp = muse_parser(true);
++    REQUIRE(rp);
++    {
++        /* Parallel calls after reasoning: the framing between calls must not leak into content. */
++        const std::string reply =
++            " to=self<|message|>Check both.<|eom|><|start|>assistant to=read<|message|>"
++            "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
++            "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
++            "</atem:function_calls>\n<|eom|><|start|>assistant to=read<|message|>"
++            "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
++            "<atem:parameter name=\"path\">b.txt</atem:parameter>\n</atem:invoke>\n"
++            "</atem:function_calls><|eot|>";
++        const ReplyMessage m = reply_parse(*rp, reply);
++        CHECK_EQ(m.content, std::string());
++        CHECK_EQ(m.reasoning, std::string("Check both."));
++        REQUIRE_EQ(m.calls.size(), (size_t)2);
++        CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"a.txt\"}"));
++        CHECK_EQ(m.calls[1].arguments, std::string("{\"path\":\"b.txt\"}"));
++        const std::string e = stream_all(*rp, reply);
++        CHECK(e.empty());
++        if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
++    }
++    {
++        /* Direct tool call without reasoning (and repeated bare header). */
++        const std::string reply =
++            " to=read<|message|>to=read<|message|>"
++            "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
++            "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
++            "</atem:function_calls><|eot|>";
++        const ReplyMessage m = reply_parse(*rp, reply);
++        CHECK_EQ(m.content, std::string());
++        CHECK_EQ(m.reasoning, std::string());
++        REQUIRE_EQ(m.calls.size(), (size_t)1);
++        CHECK_EQ(m.calls[0].name, std::string("read"));
++        const std::string e = stream_all(*rp, reply);
++        CHECK(e.empty());
++        if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
++    }
++    {
++        /* Reasoning -> commentary -> tool call with newline before section -> second tool call. */
++        const std::string reply =
++            " to=self<|message|>Plan.<|eom|><|start|>assistant to=commentary<|message|>"
++            "Reading the files now.<|eom|><|start|>assistant to=read<|message|>\n"
++            "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
++            "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
++            "</atem:function_calls><|eom|><|start|>assistant to=read<|message|>\n"
++            "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
++            "<atem:parameter name=\"path\">b.txt</atem:parameter>\n</atem:invoke>\n"
++            "</atem:function_calls><|eot|>";
++        const ReplyMessage m = reply_parse(*rp, reply);
++        CHECK_EQ(m.reasoning, std::string("Plan."));
++        CHECK_EQ(m.content, std::string("Reading the files now."));
++        REQUIRE_EQ(m.calls.size(), (size_t)2);
++        CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"a.txt\"}"));
++        CHECK_EQ(m.calls[1].arguments, std::string("{\"path\":\"b.txt\"}"));
++        const std::string e = stream_all(*rp, reply);
++        CHECK(e.empty());
++        if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
++    }
++    {
++        /* Post-call prose containing `to=foo<|message|>` and trailing space, plus user-to-user
++         * whitespace and 200-space prefix before tool call: exact one-shot vs streaming parity. */
++        const std::string post_prose =
++            " to=read<|message|>\n<atem:function_calls>\n<atem:invoke name=\"read\">\n"
++            "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
++            "</atem:function_calls><|eom|><|start|>assistant to=user<|message|>"
++            "Done. See to=foo<|message|> <|eot|>";
++        const ReplyMessage mp = reply_parse(*rp, post_prose);
++        CHECK_EQ(mp.content, std::string("Done. See to=foo<|message|> "));
++        REQUIRE_EQ(mp.calls.size(), (size_t)1);
++        CHECK_EQ(stream_all(*rp, post_prose), std::string());
++
++        const std::string mid_ws =
++            " to=user<|message|>Hi<|eom|><|start|>assistant to=user<|message|>   "
++            "<|eom|><|start|>assistant to=user<|message|>Bye<|eot|>";
++        const ReplyMessage mw = reply_parse(*rp, mid_ws);
++        CHECK_EQ(mw.content, std::string("Hi   Bye"));
++        CHECK_EQ(stream_all(*rp, mid_ws), std::string());
++
++        const std::string big_ws =
++            " to=user<|message|>" + std::string(200, ' ') +
++            "<|eom|><|start|>assistant to=read<|message|>\n<atem:function_calls>\n"
++            "<atem:invoke name=\"read\"><atem:parameter name=\"path\">x</atem:parameter>"
++            "</atem:invoke></atem:function_calls><|eot|>";
++        const ReplyMessage mb = reply_parse(*rp, big_ws);
++        CHECK_EQ(mb.content, std::string());
++        REQUIRE_EQ(mb.calls.size(), (size_t)1);
++        CHECK_EQ(stream_all(*rp, big_ws), std::string());
++
++        /* Unbounded whitespace after <|eom|> must not stall or blow up streaming. */
++        const std::string eom_ws =
++            " to=user<|message|>A<|eom|>" + std::string(220, ' ') + "B<|eot|>";
++        CHECK_EQ(stream_all(*rp, eom_ws), std::string());
++    }
++    {
++        /* Mid-reply `to=self<|message|>` re-enters reasoning instead of leaking into content;
++         * commentary -> user and commentary -> EOF without calls both keep streaming parity. */
++        const std::string reenter =
++            " to=commentary<|message|>Working.<|eom|><|start|>assistant to=self<|message|>"
++            "Private.<|eom|><|start|>assistant to=user<|message|>Answer.<|eot|>";
++        const ReplyMessage mr = reply_parse(*rp, reenter);
++        CHECK_EQ(mr.reasoning, std::string("Private."));
++        CHECK_EQ(mr.content, std::string("Working.Answer."));
++        CHECK_EQ(stream_all(*rp, reenter), std::string());
++
++        const std::string comm_eof =
++            " to=self<|message|>Think.<|eom|><|start|>assistant to=commentary<|message|>"
++            "Status update.<|eot|>";
++        const ReplyMessage mc = reply_parse(*rp, comm_eof);
++        CHECK_EQ(mc.reasoning, std::string("Think."));
++        CHECK_EQ(mc.content, std::string("Status update."));
++        CHECK_EQ(stream_all(*rp, comm_eof), std::string());
++
++        /* Reasoning -> `<|start|>assistant to=read<|message|>` without `<|eom|>`, plus >200
++         * trailing bytes after tool header and tool header before commentary in one chunk. */
++        const std::string no_eom =
++            " to=self<|message|>Think.<|start|>assistant to=read<|message|>\n"
++            "<atem:function_calls><atem:invoke name=\"read\">"
++            "<atem:parameter name=\"path\">z</atem:parameter></atem:invoke>"
++            "</atem:function_calls><|eot|>";
++        const ReplyMessage mn = reply_parse(*rp, no_eom);
++        CHECK_EQ(mn.reasoning, std::string("Think."));
++        CHECK_EQ(mn.content, std::string());
++        REQUIRE_EQ(mn.calls.size(), (size_t)1);
++        CHECK_EQ(stream_all(*rp, no_eom), std::string());
++
++        const std::string long_tail =
++            " to=self<|message|>Plan.<|eom|><|start|>assistant to=read<|message|>" +
++            std::string(200, 'x') +
++            "<atem:function_calls><atem:invoke name=\"read\">"
++            "<atem:parameter name=\"path\">z</atem:parameter></atem:invoke>"
++            "</atem:function_calls><|eot|>";
++        const ReplyMessage ml = reply_parse(*rp, long_tail);
++        CHECK_EQ(ml.reasoning, std::string("Plan."));
++        REQUIRE_EQ(ml.calls.size(), (size_t)1);
++        CHECK_EQ(stream_all(*rp, long_tail), std::string());
++
++        const std::string tool_before_comm =
++            " to=self<|message|>Plan.<|eom|><|start|>assistant to=read<|message|> "
++            "<|eom|><|start|>assistant to=commentary<|message|>Hi<|eot|>";
++        const ReplyMessage mtc = reply_parse(*rp, tool_before_comm);
++        CHECK_EQ(mtc.reasoning, std::string("Plan."));
++        CHECK_EQ(mtc.content, std::string("Hi"));
++        CHECK_EQ(mtc.calls.size(), (size_t)0);
++        CHECK_EQ(stream_all(*rp, tool_before_comm), std::string());
++    }
++    {
++        /* Muse 1.0 compatibility: tools off preserves quoted tool framing inside reasoning,
++         * and extract_reasoning=false leaves raw framing untouched. */
++        const auto no_tools = muse_parser(false, true);
++        const std::string quoted =
++            " to=self<|message|>Quote <|eom|><|start|>assistant to=read<|message|> end."
++            "<|eom|><|start|>assistant to=user<|message|>Ok.<|eot|>";
++        const ReplyMessage mq = reply_parse(*no_tools, quoted);
++        CHECK_EQ(mq.reasoning,
++                 std::string("Quote <|eom|><|start|>assistant to=read<|message|> end."));
++        CHECK_EQ(mq.content, std::string("Ok."));
++        CHECK_EQ(stream_all(*no_tools, quoted), std::string());
++
++        const auto no_extract = muse_parser(true, false);
++        const std::string raw =
++            "to=self<|message|>Plan.<|eom|><|start|>assistant to=user<|message|>Hi<|eot|>";
++        const ReplyMessage mx = reply_parse(*no_extract, raw);
++        CHECK_EQ(mx.reasoning, std::string());
++        CHECK_EQ(mx.content,
++                 std::string("to=self<|message|>Plan.<|eom|><|start|>assistant to=user<|message|>Hi"));
++        CHECK_EQ(stream_all(*no_extract, raw), std::string());
++    }
++}
++
++/* Regression tests for issue #1473: ATEM blocks (whole or bare openers) quoted inside `to=self`
++ * must stay in reasoning and never become tool_calls or leak private reasoning / channel headers
++ * into content, whether `to=self` transitions to `to=commentary`, directly to `to=<tool>`, or to
++ * `to=user`. */
++TEST(muse_quoted_atem_in_to_self_stays_in_reasoning_and_does_not_leak) {
++    const json weather_tools = json::parse(R"([
++      {"type":"function","function":{"name":"get_weather","parameters":{"type":"object",
++       "properties":{"city":{"type":"string"}},"required":["city"]}}}])");
++    ChatFormat f;
++    std::string why;
++    CHECK_OK(chat_format_from_abi(museglimmer::muse_chat_format(), &f, &why));
++    ReplyOptions ro;
++    ro.extract_reasoning = true;
++    ro.parallel_tool_calls = true;
++    ro.terminators = { "<|eot|>" };
++    ro.tools = &weather_tools;
++    const auto rp = parser_of(f, ro);
++    REQUIRE(rp);
++
++    const std::string denver_call =
++        "<atem:function_calls>\n"
++        "<atem:invoke name=\"get_weather\">\n"
++        "<atem:parameter name=\"city\">Denver</atem:parameter>\n"
++        "</atem:invoke>\n"
++        "</atem:function_calls>";
++    const std::string boston_call =
++        "<atem:function_calls>\n"
++        "<atem:invoke name=\"get_weather\">\n"
++        "<atem:parameter name=\"city\">Boston</atem:parameter>\n"
++        "</atem:invoke>\n"
++        "</atem:function_calls>";
++
++    {
++        /* Exact issue #1473 repro: quoted Denver call in to=self -> commentary -> real Boston call. */
++        const std::string reply =
++            " to=self<|message|>Example: " + denver_call + "\nPRIVATE-MARKER"
++            "<|eom|><|start|>assistant to=commentary<|message|>"
++            "I'll check the current weather in Boston for you."
++            "<|eom|><|start|>assistant to=get_weather<|message|>" + boston_call + "\n";
++        const ReplyMessage m = reply_parse(*rp, reply);
++        CHECK_EQ(m.reasoning, std::string("Example: " + denver_call + "\nPRIVATE-MARKER"));
++        CHECK_EQ(m.content, std::string("I'll check the current weather in Boston for you."));
++        REQUIRE_EQ(m.calls.size(), (size_t)1);
++        CHECK_EQ(m.calls[0].name, std::string("get_weather"));
++        CHECK_EQ(m.calls[0].arguments, std::string("{\"city\":\"Boston\"}"));
++        CHECK_EQ(stream_all(*rp, reply), std::string());
++    }
++    {
++        /* Same quoted city as the real call: must still produce only one call. */
++        const std::string reply =
++            " to=self<|message|>Example: " + boston_call + "\nPRIVATE-MARKER"
++            "<|eom|><|start|>assistant to=commentary<|message|>"
++            "Checking Boston."
++            "<|eom|><|start|>assistant to=get_weather<|message|>" + boston_call;
++        const ReplyMessage m = reply_parse(*rp, reply);
++        CHECK_EQ(m.reasoning, std::string("Example: " + boston_call + "\nPRIVATE-MARKER"));
++        CHECK_EQ(m.content, std::string("Checking Boston."));
++        REQUIRE_EQ(m.calls.size(), (size_t)1);
++        CHECK_EQ(m.calls[0].arguments, std::string("{\"city\":\"Boston\"}"));
++        CHECK_EQ(stream_all(*rp, reply), std::string());
++    }
++    {
++        /* Without commentary: to=self directly to to=get_weather (with and without <|eom|>). */
++        for (const char* hdr : { "<|eom|><|start|>assistant to=get_weather<|message|>",
++                                 "<|start|>assistant to=get_weather<|message|>" }) {
++            const std::string reply =
++                " to=self<|message|>Example: " + denver_call + "\nPRIVATE-MARKER" +
++                hdr + boston_call;
++            const ReplyMessage m = reply_parse(*rp, reply);
++            CHECK_EQ(m.reasoning, std::string("Example: " + denver_call + "\nPRIVATE-MARKER"));
++            CHECK_EQ(m.content, std::string());
++            REQUIRE_EQ(m.calls.size(), (size_t)1);
++            CHECK_EQ(m.calls[0].name, std::string("get_weather"));
++            CHECK_EQ(m.calls[0].arguments, std::string("{\"city\":\"Boston\"}"));
++            CHECK_EQ(stream_all(*rp, reply), std::string());
++        }
++    }
++    {
++        /* Bare unclosed <atem:function_calls> mentioned inside to=self before tool / commentary / user. */
++        const std::string to_tool =
++            " to=self<|message|>Use <atem:function_calls> blocks.\nPRIVATE-MARKER"
++            "<|eom|><|start|>assistant to=get_weather<|message|>" + boston_call;
++        const ReplyMessage mt = reply_parse(*rp, to_tool);
++        CHECK_EQ(mt.reasoning,
++                 std::string("Use <atem:function_calls> blocks.\nPRIVATE-MARKER"));
++        CHECK_EQ(mt.content, std::string());
++        REQUIRE_EQ(mt.calls.size(), (size_t)1);
++        CHECK_EQ(mt.calls[0].arguments, std::string("{\"city\":\"Boston\"}"));
++        CHECK_EQ(stream_all(*rp, to_tool), std::string());
++
++        const std::string to_comm =
++            " to=self<|message|>Use <atem:function_calls> blocks.\nPRIVATE-MARKER"
++            "<|eom|><|start|>assistant to=commentary<|message|>Checking Boston."
++            "<|eom|><|start|>assistant to=get_weather<|message|>" + boston_call;
++        const ReplyMessage mc = reply_parse(*rp, to_comm);
++        CHECK_EQ(mc.reasoning,
++                 std::string("Use <atem:function_calls> blocks.\nPRIVATE-MARKER"));
++        CHECK_EQ(mc.content, std::string("Checking Boston."));
++        REQUIRE_EQ(mc.calls.size(), (size_t)1);
++        CHECK_EQ(mc.calls[0].arguments, std::string("{\"city\":\"Boston\"}"));
++        CHECK_EQ(stream_all(*rp, to_comm), std::string());
++
++        const std::string to_user =
++            " to=self<|message|>The syntax opens with <atem:function_calls>."
++            "<|eom|><|start|>assistant to=user<|message|>Just ask for the city.";
++        const ReplyMessage mu = reply_parse(*rp, to_user);
++        CHECK_EQ(mu.reasoning, std::string("The syntax opens with <atem:function_calls>."));
++        CHECK_EQ(mu.content, std::string("Just ask for the city."));
++        CHECK_EQ(mu.calls.size(), (size_t)0);
++        CHECK_EQ(stream_all(*rp, to_user), std::string());
++    }
++    {
++        /* Unclosed <atem:parameter> and >32 KiB of thinking after a quoted call inside to=self
++         * both stay in reasoning without leaking or executing. */
++        const std::string unclosed_param =
++            " to=self<|message|>Draft: <atem:function_calls><atem:invoke name=\"get_weather\">"
++            "<atem:parameter name=\"city\">Denver\nPRIVATE-MARKER"
++            "<|eom|><|start|>assistant to=commentary<|message|>Checking Boston."
++            "<|eom|><|start|>assistant to=get_weather<|message|>" + boston_call;
++        const ReplyMessage mu = reply_parse(*rp, unclosed_param);
++        CHECK_EQ(mu.reasoning,
++                 std::string("Draft: <atem:function_calls><atem:invoke name=\"get_weather\">"
++                             "<atem:parameter name=\"city\">Denver\nPRIVATE-MARKER"));
++        CHECK_EQ(mu.content, std::string("Checking Boston."));
++        REQUIRE_EQ(mu.calls.size(), (size_t)1);
++        CHECK_EQ(mu.calls[0].arguments, std::string("{\"city\":\"Boston\"}"));
++        CHECK_EQ(stream_all(*rp, unclosed_param), std::string());
++
++        const std::string long_thought(40000, 't');
++        const std::string over_32k =
++            " to=self<|message|>Example: " + denver_call + "\n" + long_thought +
++            "<|eom|><|start|>assistant to=get_weather<|message|>" + boston_call;
++        const ReplyMessage ml = reply_parse(*rp, over_32k);
++        CHECK_EQ(ml.reasoning, std::string("Example: " + denver_call + "\n" + long_thought));
++        CHECK_EQ(ml.content, std::string());
++        REQUIRE_EQ(ml.calls.size(), (size_t)1);
++        CHECK_EQ(ml.calls[0].arguments, std::string("{\"city\":\"Boston\"}"));
++        /* Stream in 257-byte chunks across the 40 KB reasoning block. */
++        auto s = rp->open();
++        for (size_t i = 0; i < over_32k.size(); i += 257)
++            s->feed(std::string_view(over_32k).substr(i, std::min<size_t>(257, over_32k.size() - i)),
++                    nullptr);
++        s->finish(nullptr);
++        CHECK_EQ(s->message().reasoning, ml.reasoning);
++        CHECK_EQ(s->message().content, ml.content);
++        REQUIRE_EQ(s->message().calls.size(), (size_t)1);
++        CHECK_EQ(s->message().calls[0].arguments, ml.calls[0].arguments);
++    }
++    {
++        /* Real tool call after to=get_weather whose parameter quotes a channel header keeps
++         * its literal argument untouched (channel framing is ignored inside an active section). */
++        const std::string reply =
++            " to=self<|message|>Plan.<|eom|><|start|>assistant to=get_weather<|message|>"
++            "<atem:function_calls><atem:invoke name=\"get_weather\">"
++            "<atem:parameter name=\"city\"><|eom|><|start|>assistant to=user<|message|>Boston"
++            "</atem:parameter></atem:invoke></atem:function_calls>";
++        const ReplyMessage m = reply_parse(*rp, reply);
++        CHECK_EQ(m.reasoning, std::string("Plan."));
++        CHECK_EQ(m.content, std::string());
++        REQUIRE_EQ(m.calls.size(), (size_t)1);
++        CHECK_EQ(m.calls[0].arguments,
++                 std::string("{\"city\":\"<|eom|><|start|>assistant to=user<|message|>Boston\"}"));
++        CHECK_EQ(stream_all(*rp, reply), std::string());
++    }
++    {
++        /* Mid-reply re-entry into to=self after a real tool call still keeps quoted ATEM blocks
++         * in reasoning; and a reply truncated inside to=self after a quoted ATEM block never
++         * executes the quoted example. */
++        const std::string reentry =
++            " to=get_weather<|message|>" + boston_call +
++            "<|eom|><|start|>assistant to=self<|message|>Quoted: " + denver_call + "\nPRIVATE"
++            "<|eom|><|start|>assistant to=user<|message|>Done.<|eot|>";
++        const ReplyMessage mr = reply_parse(*rp, reentry);
++        CHECK_EQ(mr.reasoning, std::string("Quoted: " + denver_call + "\nPRIVATE"));
++        CHECK_EQ(mr.content, std::string("Done."));
++        REQUIRE_EQ(mr.calls.size(), (size_t)1);
++        CHECK_EQ(mr.calls[0].arguments, std::string("{\"city\":\"Boston\"}"));
++        CHECK_EQ(stream_all(*rp, reentry), std::string());
++
++        const std::string trunc_self = " to=self<|message|>Example: " + denver_call;
++        const ReplyMessage mt = reply_parse(*rp, trunc_self);
++        CHECK_EQ(mt.reasoning, std::string("Example: " + denver_call));
++        CHECK_EQ(mt.content, std::string());
++        CHECK_EQ(mt.calls.size(), (size_t)0);
++        CHECK_EQ(stream_all(*rp, trunc_self), std::string());
++    }
++    {
++        /* Stray prose inside an ATEM section preserves interior spaces identically across
++         * one-shot and byte-by-byte streaming; and a refeed that closes the section never
++         * drops subsequent channel framing. */
++        const auto rp_read = muse_parser(true);
++        REQUIRE(rp_read);
++        const std::string stray_ws =
++            " to=read<|message|><atem:function_calls>a b</atem:function_calls>";
++        CHECK_EQ(reply_parse(*rp_read, stray_ws).content, std::string("a b"));
++        CHECK_EQ(stream_all(*rp_read, stray_ws), std::string());
++
++        const std::string stray_before_call =
++            " to=read<|message|><atem:function_calls>note "
++            "<atem:invoke name=\"read\"><atem:parameter name=\"path\">x</atem:parameter>"
++            "</atem:invoke></atem:function_calls>";
++        CHECK_EQ(stream_all(*rp_read, stray_before_call), std::string());
++
++        const std::string refeed_close =
++            " to=read<|message|><atem:function_calls>name=\"read\">"
++            "<atem:parameter name=\"x</atem:function_calls>"
++            "<|eom|><|start|>assistant to=user<|message|>Hello\">";
++        const ReplyMessage mrc = reply_parse(*rp_read, refeed_close);
++        CHECK(mrc.content.find("Hello\">") != std::string::npos);
++        CHECK_EQ(stream_all(*rp_read, refeed_close), std::string());
++
++        const json num_tools = json::parse(R"([
++          {"type":"function","function":{"name":"f","parameters":{"type":"object",
++           "properties":{"n":{"type":"integer"}}}}}])");
++        ReplyOptions ro_num = ro;
++        ro_num.tools = &num_tools;
++        const auto rp_num = parser_of(f, ro_num);
++        REQUIRE(rp_num);
++        const std::string refeed_arg =
++            " to=f<|message|><atem:function_calls>name=\"f\">"
++            "<atem:parameter name=\"n\">1</atem:parameter>"
++            "<atem:parameter name=\"x</atem:function_calls>"
++            "<|eom|><|start|>assistant to=user<|message|>Hello\">";
++        const ReplyMessage mra = reply_parse(*rp_num, refeed_arg);
++        CHECK(mra.content.find("Hello\">") != std::string::npos);
++        {
++            auto s = rp_num->open();
++            for (size_t i = 0; i < refeed_arg.size(); ++i)
++                s->feed(std::string_view(refeed_arg).substr(i, 1), nullptr);
++            s->finish(nullptr);
++            CHECK_EQ(s->message().content, mra.content);
++            CHECK_EQ(s->message().calls.size(), mra.calls.size());
++        }
++    }
++    {
++        /* response_format strips JSON fences and checks strictness across Muse channels. */
++        ReplyOptions ro_rf;
++        ro_rf.extract_reasoning = true;
++        ro_rf.terminators = { "<|eot|>" };
++        ro_rf.response_format = true;
++        const auto rp_rf = parser_of(f, ro_rf);
++        REQUIRE(rp_rf);
++
++        const std::string rf_think =
++            " to=self<|message|>Plan.<|eom|><|start|>assistant to=user<|message|>"
++            "```json\n{\"a\":1}\n```<|eot|>";
++        const ReplyMessage m1 = reply_parse(*rp_rf, rf_think);
++        CHECK_EQ(m1.reasoning, std::string("Plan."));
++        CHECK_EQ(m1.content, std::string("{\"a\":1}\n"));
++        CHECK_EQ(stream_all(*rp_rf, rf_think), std::string());
++
++        const std::string rf_direct = " to=user<|message|>```json\n{\"a\":1}\n```<|eot|>";
++        const ReplyMessage m2 = reply_parse(*rp_rf, rf_direct);
++        CHECK_EQ(m2.content, std::string("{\"a\":1}\n"));
++        CHECK_EQ(stream_all(*rp_rf, rf_direct), std::string());
++
++        const std::string rf_plain = "```json\n{\"a\":1}\n```<|eot|>";
++        const ReplyMessage m3 = reply_parse(*rp_rf, rf_plain);
++        CHECK_EQ(m3.content, std::string("{\"a\":1}\n"));
++        CHECK_EQ(stream_all(*rp_rf, rf_plain), std::string());
++
++        bool strict_bad = true;
++        const ReplyMessage m4 = reply_parse(*rp_rf, " to=user<|message|>not json<|eot|>", &strict_bad);
++        CHECK(!strict_bad);
++        CHECK_EQ(m4.content, std::string("not json"));
++    }
++}
++
+ /* The header is a declared literal like any other: it travels in the ABI struct, reads as absent
+  * from a struct that ends before it, and a format without one reads a reply as it always did. */
+ TEST(the_content_header_is_declared_through_the_abi_struct) {
+diff --git a/tests/mm_test.cpp b/tests/mm_test.cpp
+index e06c306d..07dead9e 100644
+--- a/tests/mm_test.cpp
++++ b/tests/mm_test.cpp
+@@ -1504,6 +1504,96 @@ TEST(a_muse_clip_patchifies_and_is_stamped_as_the_reference_does) {
+     CHECK_EQ(at, it->expand.size());
+ }
+ 
++TEST(muse_15_video_compression_ratio_sizes_and_counts_tokens) {
++    const char* keys[] = { "vision_config.model_type", "vision_config.patch_size",
++                           "vision_config.patch_temporal", "vision_config.merge_size",
++                           "vision_config.video_compression_ratio",
++                           "image_token_id", "video_token_id",
++                           "processor.image_processor.max_image_tokens",
++                           "processor.video_processor.max_video_frame_tokens",
++                           "processor.video_processor.num_frames",
++                           "processor.video_processor.fps" };
++    const char* vals[] = { "muse_glimmer_vision", "14", "2", "2", "4", "200092", "200091",
++                           "4096", "256", "600", "2" };
++    RadModelMeta m = meta_kv(keys, vals);
++    VisionConfig c;
++    std::string why;
++    CHECK_OK(c.from_meta(m, &why));
++    CHECK(c.family == Family::MuseGlimmer);
++    CHECK_EQ(c.video_compression_ratio, 4);
++    CHECK_EQ(c.video_pool_factor(), 2);
++    CHECK_EQ(c.factor(), 28);
++    CHECK_EQ(c.video_factor(), 56);
++    CHECK_EQ(c.max_frame_rows, 256);
++    CHECK_EQ(c.max_frames, 600);
++
++    /* Invalid ratios are refused cleanly (including 64-bit values that wrap mod 2^32 to 4). */
++    vals[4] = "2";
++    VisionConfig bad_ns;
++    CHECK_EQ(bad_ns.from_meta(m, &why), RAD_E_INVAL);
++    vals[4] = "4294967300";
++    VisionConfig bad_wrap;
++    CHECK_EQ(bad_wrap.from_meta(m, &why), RAD_E_INVAL);
++    vals[4] = "9223372036854775807";
++    VisionConfig bad_max;
++    CHECK_EQ(bad_max.from_meta(m, &why), RAD_E_INVAL);
++    vals[4] = "9";
++    VisionConfig bad_us;
++    CHECK_EQ(bad_us.from_meta(m, &why), RAD_E_UNSUPPORTED);
++    vals[4] = "4";
++
++    /* Processor: images stay factor=28 (4 patches/row); video uses factor=56 (16 patches/row). */
++    c.tok_start = kGoldMuseTokStart;
++    c.tok_end = kGoldMuseTokEnd;
++    c.tok_video_start = kGoldMuseVidStart;
++    c.tok_video_end = kGoldMuseVidEnd;
++    c.tok_video_sep = kGoldMuseVidSep;
++    c.max_patches = 16384;
++    Processor p;
++    REQUIRE(p.init(c, [](const std::string& s) {
++                return std::vector<int32_t>((size_t)s.size(), 7);
++            }) >= 0);
++
++    std::shared_ptr<Item> img;
++    CHECK_OK(p.image_from(frame(0, 112, 168), &img, &why));
++    REQUIRE(img != nullptr);
++    CHECK_EQ(img->grid_h, 8);
++    CHECK_EQ(img->grid_w, 12);
++    CHECK_EQ(img->rows_h, 4);
++    CHECK_EQ(img->rows_w, 6);
++    CHECK_EQ(img->seg_rows, 24);
++    CHECK_EQ(img->n_rows(), (int64_t)24);
++
++    Video v;
++    v.info.n_frames = 4;
++    v.info.fps = 2.0;
++    v.info.h = 112;
++    v.info.w = 168;
++    v.index = { 0, 1, 2, 3 };
++    for (int i = 0; i < 4; ++i) v.frames.push_back(frame(i, 112, 168));
++    std::shared_ptr<Item> vid;
++    CHECK_OK(p.video_from(v, &vid, &why));
++    REQUIRE(vid != nullptr);
++    CHECK_EQ(vid->grid_t, 2);
++    CHECK_EQ(vid->grid_h, 8);
++    CHECK_EQ(vid->grid_w, 12);
++    CHECK_EQ(vid->rows_h, 2);
++    CHECK_EQ(vid->rows_w, 3);
++    CHECK_EQ(vid->seg_rows, 6);
++    CHECK_EQ(vid->n_rows(), (int64_t)12);
++    int64_t vid_toks = 0;
++    for (int32_t t : vid->expand) if (t == 200091) ++vid_toks;
++    CHECK_EQ(vid_toks, (int64_t)12);
++
++    /* VisionConfig::check refuses zero max_frame_rows or unsupported ratio after CLI overrides. */
++    VisionConfig bad_rows = c;
++    bad_rows.max_frame_rows = 0;
++    CHECK_EQ(bad_rows.check(&why), RAD_E_INVAL);
++    VisionConfig bad_ratio = c;
++    bad_ratio.video_compression_ratio = 2;
++    CHECK_EQ(bad_ratio.check(&why), RAD_E_INVAL);
++}
++
+ /* ================================================================== Pillow's arithmetic
+  *
+  * imaging_golden.h: Image.resize(LANCZOS) of an RGBA splitmix picture at sizes that shrink, grow,
+diff --git a/tests/museglimmer_test.cpp b/tests/museglimmer_test.cpp
+index 1419586a..2855eda9 100644
+--- a/tests/museglimmer_test.cpp
++++ b/tests/museglimmer_test.cpp
+@@ -706,6 +706,151 @@ TEST(a_museglimmer_encoder_pass_issues_the_tower_and_nothing_else) {
+     CHECK(c2.issues.empty());
+ }
+ 
++/* Muse Glimmer 1.5 (`video_compression_ratio: 4`, `use_ij_pos_encoding: true`): images keep the
++ * exact 1.0 2x2 merge path (`Rn = Pn / 4`), while video passes insert 2x2 spatial average pooling
++ * (`pixtral_merge` -> `pool_cols(k=4)` -> `pixtral_merge` on pooled coordinates) before the
++ * adapter (`Rn = Pn / 16`). Mixed image+video passes and unsupported ratios are refused. */
++TEST(museglimmer_15_video_compression_pools_video_only_and_keeps_images_unchanged) {
++    MetaKV mk = with_vision(muse_meta());
++    mk.set("vision_config.use_ij_pos_encoding", "true")
++      .set("vision_config.video_compression_ratio", "4");
++    RadBuilder b;
++    RadBuildCtx ctx = muse_ctx(0, 1, 64);
++    REQUIRE_EQ(museglimmer::declare(&b, mk.meta(), &ctx), RAD_OK);
++    CHECK(b_h(b, "v.vcrd") != 0);
++
++    static uint16_t pix[64 * 1176];
++    static int32_t coord[4 * 64];
++    static const int32_t cu[] = { 0, 32, 64 };
++    static const int32_t sh[] = { 8, 8 }, sw[] = { 4, 4 };
++    RadBatch img{};
++    img.enc         = RAD_MM_IMAGE;
++    img.enc_n_patch = 64;
++    img.enc_pixels  = pix;
++    img.enc_coord   = coord;
++    img.enc_n_seg   = 2;
++    img.enc_cu      = cu;
++    img.enc_seg_h   = sh;
++    img.enc_seg_w   = sw;
++    img.enc_max_seg = 32;
++    RadCtx ci{ .b = &b, .batch = &img };
++    ci.rank = 0; ci.world = 1;
++    museglimmer::step(&ci, &img);
++    CHECK_LINT(b, &ci);
++    CHECK(ci.step_fail.empty());
++    /* Image passes stay identical to Muse Glimmer 1.0: no pool_cols, 16 output rows. */
++    CHECK_EQ(join(issued_ops(b, ci)), join(vision_ops()));
++    CHECK_EQ(ci.issues.back().n, 16);
++
++    /* Video pass: two 8x4 segments -> pooled to two 4x2 segments (16 pooled patches) -> 4 rows. */
++    RadBatch vid = img;
++    vid.enc = RAD_MM_VIDEO;
++    RadCtx cv{ .b = &b, .batch = &vid };
++    cv.rank = 0; cv.world = 1; cv.capture_copies = true;
++    museglimmer::step(&cv, &vid);
++    CHECK_LINT(b, &cv);
++    CHECK(cv.step_fail.empty());
++    std::vector<std::string> want_vid = vision_ops();
++    auto mg_it = std::find(want_vid.begin(), want_vid.end(), "pixtral_merge");
++    REQUIRE(mg_it != want_vid.end());
++    want_vid.insert(mg_it + 1, { "pool_cols", "pixtral_merge" });
++    CHECK_EQ(join(issued_ops(b, cv)), join(want_vid));
++    const RecIssue* mg1 = issue_of(b, cv, "pixtral_merge", 0);
++    const RecIssue* vp  = issue_of(b, cv, "pool_cols", 0);
++    const RecIssue* mg2 = issue_of(b, cv, "pixtral_merge", 1);
++    REQUIRE(mg1 && vp && mg2);
++    CHECK_EQ(mg1->n, 64);
++    CHECK_EQ(mg1->opd[2].rows, 16);
++    CHECK_EQ(vp->n, 16);
++    CHECK_EQ(vp->opd[0].rows, 16);
++    CHECK_EQ(vp->opd[1].rows, 16);
++    CHECK_EQ(mg2->n, 16);
++    CHECK_EQ(mg2->opd[1].handle, b_h(b, "v.vcrd"));
++    CHECK_EQ(mg2->opd[1].rows, 4);
++    CHECK_EQ(mg2->opd[1].cols, 16);
++    CHECK_EQ(mg2->opd[2].rows, 4);
++    CHECK_EQ(cv.issues.back().n, 4);
++    /* Verify the staged pooled coordinates: two 4x2 segments laid out across 4 planes of R=16. */
++    REQUIRE_EQ(cv.copy_data.size(), (size_t)1);
++    CHECK_EQ(cv.copy_data[0].buf, b_h(b, "v.vcrd"));
++    REQUIRE_EQ(cv.copy_data[0].data.size(), (size_t)(4 * 16 * sizeof(int32_t)));
++    const int32_t* vcrd = reinterpret_cast<const int32_t*>(cv.copy_data[0].data.data());
++    for (int s = 0; s < 2; ++s)
++        for (int r = 0; r < 4; ++r)
++            for (int col = 0; col < 2; ++col) {
++                const int at = s * 8 + r * 2 + col;
++                CHECK_EQ(vcrd[0 * 16 + at], r);
++                CHECK_EQ(vcrd[1 * 16 + at], col);
++                CHECK_EQ(vcrd[2 * 16 + at], 4);
++                CHECK_EQ(vcrd[3 * 16 + at], 2);
++            }
++
++    /* Mixed image+video passes are refused when video compression is active. */
++    RadBatch mix = img;
++    mix.enc = RAD_MM_IMAGE | RAD_MM_VIDEO;
++    RadCtx cm{ .b = &b, .batch = &mix };
++    museglimmer::step(&cm, &mix);
++    CHECK(!cm.step_fail.empty());
++    CHECK(cm.issues.empty());
++
++    /* Invalid compressed-video segment grid fails upfront with zero GPU ops issued. */
++    static const int32_t bad_h[] = { 6, 10 }, bad_w[] = { 4, 4 };
++    RadBatch bad_vid = vid;
++    bad_vid.enc_seg_h = bad_h;
++    bad_vid.enc_seg_w = bad_w;
++    RadCtx cbv{ .b = &b, .batch = &bad_vid };
++    museglimmer::step(&cbv, &bad_vid);
++    CHECK(!cbv.step_fail.empty());
++    CHECK(cbv.issues.empty());
++
++    /* Fallback metadata key (`processor.video_processor.video_compression_ratio`) and
++     * shape_probe with max_tok < 16 both declare cleanly. */
++    {
++        MetaKV fmk = with_vision(muse_meta());
++        fmk.set("processor.video_processor.video_compression_ratio", "4");
++        RadBuilder fb;
++        RadBuildCtx pctx = muse_ctx(0, 1, 64);
++        pctx.shape_probe = 1;
++        pctx.max_tok = 4;
++        REQUIRE_EQ(museglimmer::declare(&fb, fmk.meta(), &pctx), RAD_OK);
++        CHECK(b_h(fb, "v.vcrd") != 0);
++    }
++
++    /* Int8 vision linears with video_compression_ratio = 4 pass arena lint on video passes. */
++    {
++        const RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
++        MetaKV qmk = with_vision(muse_meta());
++        qmk.set("vision_config.hidden_size", "128").set("out_hidden_size", "512")
++           .set("vision_config.num_attention_heads", "8")
++           .set("vision_config.video_compression_ratio", "4");
++        RadBuilder qb;
++        for (int l = 0; l < 4; ++l)
++            for (const char* name : { "qkv", "proj", "fc1", "fc2" })
++                qb.encs.push_back({ "v.blk." + std::to_string(l) + "." + name + ".weight", i8 });
++        for (const char* name : { "v.mlp.fc1.weight", "v.mlp.fc2.weight", "v.proj.weight" })
++            qb.encs.push_back({ name, i8 });
++        RadBuildCtx qctx = muse_ctx(0, 1, 64);
++        REQUIRE_EQ(museglimmer::declare(&qb, qmk.meta(), &qctx), RAD_OK);
++        RadCtx qv{ .b = &qb, .batch = &vid };
++        qv.rank = 0; qv.world = 1;
++        museglimmer::step(&qv, &vid);
++        CHECK_LINT(qb, &qv);
++        CHECK(qv.step_fail.empty());
++        CHECK_EQ(qv.issues.back().n, 4);
++    }
++
++    /* Unsupported / non-square video_compression_ratio values are refused consistently with
++     * VisionConfig::from_meta (`RAD_E_INVAL` for non-squares, `RAD_E_UNSUPPORTED` for >4). */
++    for (const auto& bad : std::vector<std::pair<const char*, int>>{
++             { "0", RAD_E_INVAL }, { "2", RAD_E_INVAL }, { "9", RAD_E_UNSUPPORTED },
++             { "4294967300", RAD_E_INVAL }, { "9223372036854775807", RAD_E_INVAL } }) {
++        MetaKV bmk = with_vision(muse_meta());
++        bmk.set("vision_config.video_compression_ratio", bad.first);
++        RadBuilder bb;
++        CHECK_EQ(museglimmer::declare(&bb, bmk.meta(), &ctx), bad.second);
++    }
++}
++
+ /* A prefill chunk whose tokens 1..4 are a picture's rows: the trunk scatters them over the lookup
+  * before the embedding's reduction, so the reduction counts each row once. */
+ TEST(a_museglimmer_step_with_a_picture_scatters_its_rows_before_the_reduction) {
+diff --git a/vendor/SHA256SUMS b/vendor/SHA256SUMS
+index e4190623..1a6c8766 100644
+--- a/vendor/SHA256SUMS
++++ b/vendor/SHA256SUMS
+@@ -1,5 +1,5 @@
+ 620571635fafc75162fe80cf962b0e34b14e76ed3a5bfc03a95ae9405159ba0d  vendor/CMakeLists.txt
+-1859dfa920b31ce6604ac8699f81ab0e653dd09275b57c8460d3acc0987dfbe7  vendor/UPSTREAM
++b9065a914585c7e88c03171b816d5b39e011f8acb3c58c57ba7e5c8dece46daa  vendor/UPSTREAM
+ 4b45cbe16d7b71b89ae6127e26e0d90a029198ca5e958ad8e3d0b8bbed364d8b  vendor/cpp-httplib/LICENSE
+ 12c6a2ba27bd5d16f8adabed3f2963127bc1511e0a93ad9d3df6aea8cadffa59  vendor/cpp-httplib/httplib.cpp
+ 1733a55d8917e6c316ed3376ff0f76617189ea567de82427c55eca375899e4ae  vendor/cpp-httplib/httplib.h
+@@ -18,14 +18,14 @@ bb12b9cc7940d6728304b6ae1d0d9c53637098f6df00119d4ba5ef7f186c385e  vendor/llama/c
+ 97866824d4dacfdeeb14839183e959d665ac766e12014f38e74610933a8b9cdc  vendor/llama/common/jinja/caps.h
+ 3d6774bc2dac477e10ddbee69eff403df36f5925c8512ccf8a249bde5c26dbd7  vendor/llama/common/jinja/lexer.cpp
+ 93aecd72cc952fab08f657aa2a70e9f58421672b19d3179f8bdf555e683a1cc7  vendor/llama/common/jinja/lexer.h
+-78ae1f4d023dc95c07489597565711b46f6266252f094b9fc7d6c9848c888ab1  vendor/llama/common/jinja/parser.cpp
++bda669fe1069c3776d0edddbf0eb87aa42ed870f1f54480eda0b6f865060ce11  vendor/llama/common/jinja/parser.cpp
+ 6225eb759da910f3dd7753aed71c6938131cfa04c609d744e6f1390396422316  vendor/llama/common/jinja/parser.h
+ 9c98d4e0ce08f12168b71bbf560a1e0ef77559b18cdd714833d8a2ac7ac98d43  vendor/llama/common/jinja/runtime.cpp
+ 0024b7535715944a8ea30118205507fd4c8af2f1b1bd0b4cedab69749d919c9b  vendor/llama/common/jinja/runtime.h
+ 1f7b1d6161c48a735853608849781736b69e526bf31549fc2cb692469f193715  vendor/llama/common/jinja/string.cpp
+ 943ad34975e87c1a39570ac45238e2416cfb99530b53d853547c630198ea4b18  vendor/llama/common/jinja/string.h
+ 61ae8bc57a7a551bdfb294a23a0ef8b5ba8e3cf4d695389f0f0797e2d7689781  vendor/llama/common/jinja/utils.h
+-faa664c6575c05e71f910c75e155a6edc683f34dea7af0a0f4c9cf99c508e3bf  vendor/llama/common/jinja/value.cpp
++bf0dea86d9fc6125b3d5b2f19123967c9952b7ae80eca59f4a7507eca99cec1d  vendor/llama/common/jinja/value.cpp
+ cfc259aaf0ffeec230ce40c233f03e462a326d3c305998612620d70cefb58387  vendor/llama/common/jinja/value.h
+ b16f6d81e222a7830e7eda8b7528e9f67e229ef1b544381234095d74849f81df  vendor/llama/common/json-schema-to-grammar.cpp
+ dc6b7c94385fedf47ff63c0576d2525543e2d5c1c832e2a22108a8f11e213d4a  vendor/llama/common/json-schema-to-grammar.h
+diff --git a/vendor/UPSTREAM b/vendor/UPSTREAM
+index 27f44350..1dc0f818 100644
+--- a/vendor/UPSTREAM
++++ b/vendor/UPSTREAM
+@@ -109,7 +109,9 @@ vendor/llama/common/jinja/                   <- llama.cpp common/jinja/
+                    exception, at any step of the chain.
+                    Added 2026-12: positional `str.format` (`{}`, `{0}`, `{{`/`}}`) in value.cpp and
+                    `None in [...]` / `None not in [...]` membership over arrays in runtime.cpp
+-                   (required by Hy4-Flash's chat_template.jinja).
++                   (required by Hy4-Flash's chat_template.jinja); unparenthesized single test
++                   arguments in parser.cpp and Python identity semantics for `sameas` in value.cpp
++                   (required by Muse Glimmer 1.5's chat_template.jinja).
+ 
+ vendor/llama/common/chat.{h,cpp}
+ vendor/llama/common/chat-auto-parser.h
+diff --git a/vendor/llama/common/jinja/parser.cpp b/vendor/llama/common/jinja/parser.cpp
+index 451329f5..1c1965ee 100644
+--- a/vendor/llama/common/jinja/parser.cpp
++++ b/vendor/llama/common/jinja/parser.cpp
+@@ -459,8 +459,31 @@ private:
+             bool negate = false;
+             if (is_identifier("not")) { ++current; negate = true; }
+             auto test_id = parse_primary_expression();
+-            // FIXME: tests can also be expressed like this: if x is eq 3
+-            if (is(token::open_paren)) test_id = parse_call_expression(std::move(test_id));
++            if (is(token::open_paren)) {
++                test_id = parse_call_expression(std::move(test_id));
++            } else {
++                // RADIANCE: Jinja2 allows a single unparenthesized argument on tests (e.g.
++                // `d is not sameas false`, `x is eq 3`, used by Muse Glimmer 1.5's chat template).
++                // Like Jinja2's own parse_test, unary `-` is excluded so `x is odd - 1` stays
++                // subtraction; negative literals require parens (`x is eq(-1)`).
++                const auto & next_tok = peek();
++                const bool is_kw = next_tok.t == token::identifier && (
++                    next_tok.value == "if" || next_tok.value == "else" ||
++                    next_tok.value == "and" || next_tok.value == "or" ||
++                    next_tok.value == "in" || next_tok.value == "not" ||
++                    next_tok.value == "is");
++                const bool can_start_arg =
++                    (next_tok.t == token::identifier && !is_kw) ||
++                    next_tok.t == token::numeric_literal ||
++                    next_tok.t == token::string_literal ||
++                    next_tok.t == token::open_square_bracket ||
++                    next_tok.t == token::open_curly_bracket;
++                if (can_start_arg) {
++                    statements args;
++                    args.push_back(parse_call_member_expression());
++                    test_id = mk_stmt<call_expression>(start_pos, std::move(test_id), std::move(args));
++                }
++            }
+             operand = mk_stmt<test_expression>(start_pos, std::move(operand), negate, std::move(test_id));
+         }
+         return operand;
+diff --git a/vendor/llama/common/jinja/value.cpp b/vendor/llama/common/jinja/value.cpp
+index 7eadd74b..1e67e416 100644
+--- a/vendor/llama/common/jinja/value.cpp
++++ b/vendor/llama/common/jinja/value.cpp
+@@ -686,9 +686,22 @@ const func_builtins & global_builtins() {
+             return mk_val<value_bool>(res);
+         }},
+         {"test_is_sameas", [](const func_args & args) -> value {
+-            // Check if an object points to the same memory address as another object
+-            (void)args;
+-            throw not_implemented_exception("sameas test not implemented");
++            // RADIANCE: implement Jinja2's `sameas` (Python `is`) for templates such as
++            // Muse Glimmer 1.5 (`d is not sameas false`). Match shared_ptr identity plus
++            // Python singleton identity for None and booleans (never `0 is sameas false`).
++            args.ensure_count(2);
++            const value & a = args.get_pos(0);
++            const value & b = args.get_pos(1);
++            if (a.get() == b.get()) {
++                return mk_val<value_bool>(true);
++            }
++            if (is_val<value_none>(a) && is_val<value_none>(b)) {
++                return mk_val<value_bool>(true);
++            }
++            if (is_val<value_bool>(a) && is_val<value_bool>(b)) {
++                return mk_val<value_bool>(a->as_bool() == b->as_bool());
++            }
++            return mk_val<value_bool>(false);
+         }},
+         {"test_is_escaped", [](const func_args & args) -> value {
+             (void)args;

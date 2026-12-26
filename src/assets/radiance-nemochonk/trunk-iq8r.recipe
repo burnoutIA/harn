@@ -1,0 +1,29 @@
+# NemoChonk-Nano-95B-A7B-Preview with an IQ8R trunk: arch/mistrallarge5, descriptor w8a8_fwht128.
+#
+#   rad-convert /srv/models/mistralai/NemoChonk-Nano-95B-A7B-Preview -o nemochonk-nano-iq8r.rad \
+#       --recipe data/recipes/nemochonk-nano-iq8r.recipe \
+#       --set quantization_config.quant_method=w8a8 --set quantization_config.fmt=fwht128 \
+#       --tokenizer <tokenizer.json> --chat-template deploy/chat-templates/mistrallarge5.jinja
+#
+# nemochonk-nano-native.recipe with the trunk's linears in IQ8R by round to nearest, as
+# q38-27b-iq8r-rtn.recipe stores them (int8 codes, a u8 scale per (row, 256 of K) under a bf16 scale
+# a row, each 128 of K Hadamard-rotated).
+#   - Routed experts match no rule: their MXFP4 planes are copied as released, bit-exact.
+#   - The MTP head's linears (layer 72) stay bf16, as the plugin serves them beside an int8 trunk.
+#   - The GDP decay/beta rows, the indexer, the router, the norms, the
+#     latent projections around the experts, the shared expert's down projection, the embedding and the vision tower stay as
+#     stored: the plugin declares those bf16.
+#
+# One rule per weight; first match wins.
+blk.72.attn_qkv.weight               cast  dtype=bf16
+blk.72.attn_output.weight            cast  dtype=bf16
+blk.72.ffn_up_shexp.weight           cast  dtype=bf16
+blk.*.gdp_in.weight                  rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.gdp_out.weight                 rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_qkv.weight                rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight             rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_up.weight                  rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down.weight                rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_up_shexp.weight            rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+# The output head (PR #1394, nemochonk-nano-iq8r-head.recipe): int8, unrotated, shared by the MTP draft.
+output.weight                        rtn   codes=i8 group=128 scale=bf16 clamp=sym rule=search

@@ -2,7 +2,7 @@ import './helpers/home.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
-import { modelById } from '../src/catalog.mjs';
+import { MODELS, modelById } from '../src/catalog.mjs';
 import { shapeRequest } from '../src/gateway.mjs';
 import { makePlan, pickBackend } from '../src/planner.mjs';
 
@@ -21,7 +21,8 @@ test('sous Linux : Strata proposé comme sous Windows', () => {
   const windows = makePlan({ ...machine(24, 128), os: { platform: 'win32' } });
   // Sous Linux, les moteurs compilés ici passent en plus : sur une RTX 30, Qwen4 ATX sous llamAmpere
   // devance le Flash-Next.
-  assert.equal(windows.upgradeModel, 'swift15-flashnext-iq2xs-strata');
+  // La plus intelligente des quantifications qui tiennent (IQ3_S), même un peu plus lente que l'IQ2_XS.
+  assert.equal(windows.upgradeModel, 'swift15-flashnext-iq3s-strata');
   assert.equal(linux.upgradeModel, 'qwen4-35b-a3b-atx-llamampere');
   assert.equal(windows.verdicts.find((v) => v.id === 'qwen4-35b-a3b-atx-llamampere').fit, 'no');
   assert.equal(windows.verdicts.find((v) => v.id === 'inkling-2-mini-sq-20').fit, 'no');
@@ -160,8 +161,8 @@ test('backend selon le pilote', () => {
 test('raisonnement : medium par défaut, niveaux du client traduits', () => {
   const model = modelById('swift15-q27-iq3s-mtp');
   assert.equal(shapeRequest({ messages: [] }, model).chat_template_kwargs.reasoning_effort, 'medium');
-  assert.equal(shapeRequest({ reasoning_effort: 'high' }, model).chat_template_kwargs.reasoning_effort, 'xhigh');
-  assert.equal(shapeRequest({ reasoning_effort: 'none' }, model).chat_template_kwargs.enable_thinking, false);
+  assert.equal(shapeRequest({}, model, 'xhigh').chat_template_kwargs.reasoning_effort, 'xhigh');
+  assert.equal(shapeRequest({}, model, 'off').chat_template_kwargs.enable_thinking, false);
   assert.equal(shapeRequest({ reasoning_effort: 'low' }, model).reasoning_effort, undefined);
   assert.equal(shapeRequest({ stream: true }, model).stream_options.include_usage, true);
 });
@@ -211,7 +212,7 @@ test('échelle commune : le score du banc remplace la note estimée', () => {
 });
 
 test('deux modèles au même nom : on affiche ce qui les distingue', async () => {
-  const { MODELS, variantOf } = await import('../src/catalog.mjs');
+  const { variantOf } = await import('../src/catalog.mjs');
   const twin = (id, repo, extra = {}) => ({ id, name: 'Qwen3.8-27B', variant: 'Q4_K_M', repo, files: [], ...extra });
   const added = [twin('a', 'unsloth/Qwen3.8-27B-GGUF'), twin('b', 'bartowski/Qwen3.8-27B-GGUF'), twin('c', 'bartowski/Qwen3.8-27B-GGUF', { dflash: {} }), twin('d', 'bartowski/Qwen3.8-27B-GGUF')];
   MODELS.push(...added);
@@ -226,8 +227,8 @@ test('deux modèles au même nom : on affiche ce qui les distingue', async () =>
 test('« Meilleur choix ici » suit la note globale mesurée, pas l’intelligence seule', () => {
   const profile = (score, tps, context) => ({ iq: { version: 3, score }, bench: { winner: { tps } }, tuning: { context } });
   // Même intelligence mesurée : le plus gros (125B) passe devant le plus rapide (27B).
-  // (Inkling SQ-20 et les fiches ATX mesurés plus bas, pour que seuls les deux comparés restent en tête.)
-  const low = ['inkling-2-mini-sq-20', 'inkling-2-mini-atx-llamampere', 'swift-inkling-2-mini-atx-llamampere', 'qwen4-35b-a3b-atx-llamampere'];
+  // (Tous les autres mesurés plus bas, pour que seuls les deux comparés restent en tête.)
+  const low = MODELS.map((m) => m.id).filter((id) => !['swift15-flashnext-iq3xxs-strata', 'swift15-q27-iq2xs-mtp'].includes(id));
   const profiles = { 'swift15-flashnext-iq3xxs-strata': profile(100, 90, 131072), 'swift15-q27-iq2xs-mtp': profile(100, 190, 153600), ...Object.fromEntries(low.map((id) => [id, profile(80, 84, 131072)])) };
   const scores = { 'swift15-flashnext-iq3xxs-strata': 100, 'swift15-q27-iq2xs-mtp': 100, ...Object.fromEntries(low.map((id) => [id, 80])) };
   assert.equal(makePlan(machine(24, 128), scores, profiles).targetModel, 'swift15-flashnext-iq3xxs-strata');

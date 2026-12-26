@@ -72,7 +72,7 @@ test('lancement : server.py de Strata avec une config écrite pour ce modèle et
 });
 
 test('passerelle : le niveau de réflexion passe par chat_template_kwargs, que le dialecte Inkling de Strata lit', () => {
-  assert.equal(shapeRequest({ messages: [], reasoning_effort: 'none' }, sq20).chat_template_kwargs.reasoning_effort, 'none');
+  assert.equal(shapeRequest({ messages: [] }, sq20, 'off').chat_template_kwargs.reasoning_effort, 'none');
   assert.equal(shapeRequest({ messages: [] }, sq20).chat_template_kwargs.reasoning_effort, 'medium');
 });
 

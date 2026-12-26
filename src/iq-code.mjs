@@ -48,7 +48,8 @@ export async function canRun(lang) {
 }
 
 // { passed, total, output } ; passed 0 si le code ne compile pas, plante ou dépasse le temps.
-export async function runTests(lang, code, tests, total) {
+// keep : longueur de sortie rendue (les tests visibles de la finale vont au modèle en entier).
+export async function runTests(lang, code, tests, total, { keep: kept = 400 } = {}) {
   const chain = await toolchain(lang);
   const token = randomBytes(8).toString('hex');
   const source = `${code}\n${tests.replaceAll('@@JETON@@', token)}`;
@@ -67,5 +68,5 @@ export async function runTests(lang, code, tests, total) {
   });
   const match = [...output.matchAll(new RegExp(`RESULTAT-${token} (\\d+)/(\\d+)`, 'g'))].at(-1);
   const passed = match && Number(match[2]) === total ? Math.min(total, Number(match[1])) : 0;
-  return { passed, total, output: output.slice(-400) };
+  return { passed, total, output: output.slice(-kept) };
 }

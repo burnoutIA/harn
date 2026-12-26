@@ -1,5 +1,5 @@
 import { modelById, ownLauncher, totalBytes } from './catalog.mjs';
-import { comboMember, comboRefusal } from './combo-state.mjs';
+import { comboMakeWay, comboMember } from './combo-state.mjs';
 import { layersOf, loadedModels, stopEngine } from './engine.mjs';
 import { busyWith } from './gpu-queue.mjs';
 import { inUse, lastUseOf } from './idle.mjs';
@@ -23,7 +23,9 @@ const WAIT_MS = 15 * 60_000;
 
 // Radiance natif ne prend que ce que demandent ses conversations (max-num-seqs × max-model-len) : réduit
 // à une seule (seqs: 1, le combo), il laisse sa place à un autre (la voix, combo.mjs).
-export const sharesCard = (model, tuning = {}) => model.engine === 'radiance-native' && tuning.seqs === 1;
+// Sauf les versions à part (radianceBuild) : les experts de NemoChonk prennent toute la place qu'on leur laisse,
+// et Muse Glimmer (~23 Gio avec une conversation) n'a pas été mesuré à côté d'un autre.
+export const sharesCard = (model, tuning = {}) => model.engine === 'radiance-native' && !model.radianceBuild && tuning.seqs === 1;
 export const exclusive = (model, tuning = {}) => (ownLauncher(model) && !sharesCard(model, tuning)) || layersOf(tuning) === 'auto' || tuning.backend === 'cpu';
 const tuningOf = (modelId) => getState().profiles?.[modelId]?.tuning ?? {};
 
@@ -32,6 +34,8 @@ const tuningOf = (modelId) => getState().profiles?.[modelId]?.tuning ?? {};
 // Un moteur au cache d'un seul type (Radiance natif : int8) le dit par son seul champ de kvBytesPerToken.
 const kvMiB = (model, tuning) => ((tuning.context ?? 32768) * (model.kvBytesPerToken?.[tuning.kv ?? 'q8_0'] ?? model.kvBytesPerToken?.q8_0 ?? model.kvBytesPerToken?.i8 ?? 35_000)) / MiB;
 export function needMiB(model, tuning = {}) {
+  // Une place bornée d'avance (combo) : le moteur met en RAM ce qui n'y tient pas.
+  if (tuning.cardMiB) return tuning.cardMiB;
   const slots = tuning.slots ?? 1;
   const measured = getState().profiles?.[model.id]?.vram;
   // Mesuré avec le même type de KV : la mesure, plus ce que change le cache (autre contexte,
@@ -41,7 +45,8 @@ export function needMiB(model, tuning = {}) {
     return Math.round(measured.mib + (cache(tuning.context ?? 32768, slots) - cache(measured.context, measured.slots ?? 1)) * 1.05);
   }
   // La vision laissée au processeur (--no-mmproj-offload) ne prend rien sur la carte.
-  const onCard = totalBytes(model) - (tuning.visionOnCpu ? model.mmproj?.bytes ?? 0 : 0);
+  // Un fichier dont une grosse part reste en RAM (la table n-gram de Qwen4) dit ce qu'il met sur la carte.
+  const onCard = model.cardWeightsGiB ? model.cardWeightsGiB * 1024 * MiB : totalBytes(model) - (tuning.visionOnCpu ? model.mmproj?.bytes ?? 0 : 0);
   return Math.round((onCard / MiB + slots * kvMiB(model, tuning) + COMPUTE_MIB) * 1.05);
 }
 
@@ -60,7 +65,7 @@ export async function makeRoom(modelId, tuning, { waitMs = WAIT_MS } = {}) {
     if (!others.length) return unloaded;
     // Un moteur exclusif déjà là occupe toute la carte, et un exclusif à charger veut la carte vide.
     const mustGo = others.filter((id) => alone || exclusive(modelById(id) ?? {}, tuningOf(id)));
-    if (mustGo.some(comboMember) && !comboMember(modelId)) throw comboRefusal(`${model.name ?? modelId}, qui veut la carte pour lui seul,`);
+    if (mustGo.some(comboMember) && !comboMember(modelId)) { await comboMakeWay(`${model.name ?? modelId}, qui veut la carte pour lui seul,`); continue; }
     let candidates = mustGo;
     if (!mustGo.length) {
       const free = await freeVram();
@@ -73,7 +78,8 @@ export async function makeRoom(modelId, tuning, { waitMs = WAIT_MS } = {}) {
     candidates = candidates.filter((id) => !comboMember(id));
     if (!candidates.length && others.some(comboMember)) {
       if (comboMember(modelId)) return unloaded;
-      throw comboRefusal(`${model.name ?? modelId} (${Math.round(need / 1024)} Go)`);
+      await comboMakeWay(`${model.name ?? modelId} (${Math.round(need / 1024)} Go)`);
+      continue;
     }
     const victim = candidates.filter((id) => !working(id)).sort((a, b) => lastUseOf(a) - lastUseOf(b))[0];
     if (victim) {

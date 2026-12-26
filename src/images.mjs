@@ -4,7 +4,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { activate } from './activation.mjs';
 import { hfSha256 } from './catalog.mjs';
-import { comboOf, comboRefusal } from './combo-state.mjs';
+import { comboMakeWay } from './combo-state.mjs';
 import { download } from './download.mjs';
 import { stopEngine } from './engine.mjs';
 import { github } from './github.mjs';
@@ -17,6 +17,7 @@ import { getLive } from './metrics.mjs';
 import { DIRS } from './paths.mjs';
 import { engineEnv, extract } from './runtimes.mjs';
 import { bus, getState, update } from './state.mjs';
+import { placeUnit, removeUnit } from './storage.mjs';
 import { stopVoice } from './voice.mjs';
 
 // La génération d'images : un moteur à part (stable-diffusion.cpp, sans interface, comme
@@ -190,12 +191,14 @@ async function reuseLocal(file, dest) {
 }
 
 const installs = new Map();
-export function installImageModel(id) {
+// storage : l'emplacement de ses fichiers (storage.mjs), pour un modèle pas encore sur le disque.
+export function installImageModel(id, { storage = null } = {}) {
   const model = imageModelById(id);
   if (!model) return Promise.reject(Object.assign(new Error('Modèle d’images inconnu'), { status: 404 }));
   if (!installs.has(id)) {
     patch(id, { installing: true, error: null, detail: 'Moteur d’images' });
     installs.set(id, (async () => {
+      await placeUnit(`image/${id}`, storage);
       await ensureImageEngine();
       for (const file of model.files) {
         const dest = pathOf(model, file);
@@ -220,7 +223,7 @@ export async function deleteImageModel(id) {
   const model = imageModelById(id);
   if (!model) throw Object.assign(new Error('Modèle d’images inconnu'), { status: 404 });
   if (installs.has(id) || images().job?.model === id) throw Object.assign(new Error('Ce modèle est en cours d’installation ou d’utilisation : attendez la fin'), { status: 409 });
-  await rm(modelDir(id), { recursive: true, force: true });
+  await removeUnit(modelDir(id));
   update((s) => { if (s.images?.models) delete s.images.models[id]; });
   const inUse = allModels().filter((other) => other.id !== id && (images().models?.[other.id]?.installedAt || installs.has(other.id)));
   const stillUsed = new Set(inUse.flatMap((other) => other.files.filter((f) => f.shared).map((f) => pathOf(other, f))));
@@ -294,7 +297,7 @@ export async function generateImage({ workspace, who = 'pi', model: wanted = nul
   const ready = installedModels();
   if (!ready.length) throw failure(409, 'Aucun modèle d’images n’est installé : l’utilisateur en installe un dans Harn, vue Modèles');
   // L'image vide la carte de ses modèles de texte : pas pendant un combo.
-  if (comboOf()) throw comboRefusal('l’image');
+  await comboMakeWay('l’image');
   const refs = [].concat(references ?? []).filter(Boolean).slice(0, 4).map((ref) => path.resolve(workspace, String(ref)));
   // Les LoRA du dossier lora/ de l'agent s'appliquent depuis la description, syntaxe
   // <lora:nom:echelle> (comme stable-diffusion-webui). Sans les chevrons, sd.cpp ignore la mention

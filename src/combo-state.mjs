@@ -16,7 +16,18 @@ export const comboText = (id) => comboOf()?.models?.find((m) => m.id === id && m
 export const comboVoice = () => comboOf()?.models?.find((m) => m.kind === 'voice')?.id ?? null;
 export const comboLabel = () => (comboOf()?.models ?? []).map((m) => m.name ?? m.id).join(' + ');
 
-// Ce qu'on répond à qui voudrait prendre la place du combo : refusé, jamais déchargé.
+// Ce qu'on répond à qui voudrait prendre la place d'un combo occupé ou épinglé : refusé.
 export function comboRefusal(what) {
-  return Object.assign(new Error(`Un combo tient la carte graphique (${comboLabel()}) : ${what} attendra qu’il s’arrête (vue Modèles, ou POST /v1/combos/stop)`), { status: 409, code: 'combo' });
+  return Object.assign(new Error(`Un combo tient la carte graphique (${comboLabel()}), en train de répondre ou épinglé : ${what} attendra qu’il s’arrête (vue Modèles, ou POST /v1/combos/stop)`), { status: 409, code: 'combo' });
+}
+
+// Un combo dont personne ne se sert cède sa place : arrêté et déchargé (combo.mjs, comboYield,
+// branché ici pour éviter que placement et voix importent combo.mjs). Occupé ou en démarrage
+// (quelqu'un vient de l'appeler), ou épinglé (keep) : refusé.
+let yielder = null;
+export const setComboYield = (fn) => { yielder = fn; };
+export async function comboMakeWay(what) {
+  if (!comboOf()) return;
+  if (yielder && await yielder(what)) return;
+  throw comboRefusal(what);
 }

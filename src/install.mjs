@@ -10,7 +10,7 @@ import { displayName, modelById, MODELS, ownLauncher } from './catalog.mjs';
 import { buildEntry, cardFacts, inspectLora, inspectRepo, installedShas, loraModelId, registerLoraModel, registerModel, unregisterModel } from './custom-models.mjs';
 import { download } from './download.mjs';
 import { stopEngine } from './engine.mjs';
-import { CHALLENGE_STACK_DIRS, strataTakes } from './runtimes.mjs';
+import { CHALLENGE_STACK_DIRS, radianceRuntimeId, strataTakes } from './runtimes.mjs';
 import { addEngine, archMissing, buildable, dropUnusedEngines, enginesFor, engineSheet, ensureEngine, findEngine, requiredPrsEngine } from './engines.mjs';
 import { busyWith, withGpu } from './gpu-queue.mjs';
 import { runtimeKind } from './loading.mjs';
@@ -22,6 +22,7 @@ import { configurePi } from './pi.mjs';
 import { assess, makePlan, OBJECTIVE } from './planner.mjs';
 import { iqScores } from './scores.mjs';
 import { getState, update } from './state.mjs';
+import { placeUnit, removeUnit } from './storage.mjs';
 import { checkHub } from './watch.mjs';
 
 // Installer, supprimer, et trouver le moteur qui manque.
@@ -30,10 +31,13 @@ import { checkHub } from './watch.mjs';
 const installs = new Map();
 // La phase d'une installation, pour l'interface : download → tune → iq → analysis, puis null.
 const setPhase = (modelId, phase, detail = null) => update((s) => { Object.assign(s.models[modelId] ??= {}, { phase, phaseDetail: detail }); });
-export function installAndTune(modelId, onDetail = () => {}, { fromCustomJob = false, ggufDir = null } = {}) {
+// storage : l'emplacement des fichiers (storage.mjs) pour un modèle pas encore sur le disque ; sans
+// lui, celui par défaut. Un modèle déjà là reste où il est.
+export function installAndTune(modelId, onDetail = () => {}, { fromCustomJob = false, ggufDir = null, storage = null } = {}) {
   if (!installs.has(modelId)) {
     installs.set(modelId, (async () => {
       const model = modelById(modelId);
+      await placeUnit(modelId, storage);
       const plan = getState().plan;
       // Une nouvelle tentative efface l'erreur de la précédente.
       update((s) => { if (s.models[modelId]) s.models[modelId].error = null; });
@@ -103,7 +107,7 @@ const ENGINE_APPROVAL_TIMEOUT_MS = 30 * 60_000;
 let jobState = null;
 export const customJobState = () => jobState;
 // name, card : ce que pi a lu sur la fiche du modèle (custom-models.mjs, cardFacts).
-export function installCustom({ url, quant, mmproj = null, sampling = null, name = null, card = null }) {
+export function installCustom({ url, quant, mmproj = null, sampling = null, name = null, card = null, storage = null }) {
   return runJob({ url, quant, step: 'inspect', detail: 'Analyse du dépôt' }, async (onProgress) => {
     const report = await inspectRepo(url);
     const chosen = report.quants.find((q) => q.quant.toUpperCase() === String(quant).toUpperCase());
@@ -142,12 +146,12 @@ export function installCustom({ url, quant, mmproj = null, sampling = null, name
     // Le tokeniseur « qwen4 » (Qwen4-35B-A3B) : le llama.cpp officiel ne le lit qu'à partir de b12977, RDNA
     // Boosts le lit grâce au correctif de Harn. Sur une Radeon où ce dernier est là, c'est lui qui sert.
     const byTokenizer = !strata && report.profile.tokenizerPre === 'qwen4' && (await enginesFor(report.profile.arch))?.some((e) => e.id === 'rdnaboosts') ? 'rdnaboosts' : null;
-    const entry = await registerModel({ repo: report.repo, quant: chosen, profile: report.profile, mmproj: projector, mtpDraft: report.mtpDraft, dspark: strata ? null : report.dspark, sampling, strata, name, card, engineOnly: required?.sheet.id ?? byTokenizer });
+    const entry = await registerModel({ repo: report.repo, quant: chosen, profile: report.profile, mmproj: projector, mtpDraft: report.mtpDraft, dspark: strata ? null : report.dspark, dflash: strata ? null : report.dflash, sampling, strata, name, card, engineOnly: required?.sheet.id ?? byTokenizer });
     const onDisk = chosen.files.every((file) => report.local[file.name]);
     // Un fichier déjà installé sous un autre nom (table n-gram de Qwen4) est repris, pas téléchargé.
     const shas = installedShas();
     const toFetch = chosen.files.filter((file) => !shas.has(file.sha256)).reduce((sum, file) => sum + file.bytes, 0) + (projector?.bytes ?? 0);
-    return benchAndTest(entry, onProgress, onDisk ? 'Fichier déjà sur cette machine : rien à télécharger' : `Téléchargement de ${(toFetch / 1e9).toFixed(1)} Go`);
+    return benchAndTest(entry, onProgress, onDisk ? 'Fichier déjà sur cette machine : rien à télécharger' : `Téléchargement de ${(toFetch / 1e9).toFixed(1)} Go`, { storage });
   });
 }
 
@@ -165,11 +169,11 @@ function runJob(start, work) {
 }
 
 // Téléchargement, banc, test d'intelligence, analyse, puis retour au modèle qui servait avant.
-async function benchAndTest(entry, onProgress, downloadDetail) {
+async function benchAndTest(entry, onProgress, downloadDetail, { storage = null } = {}) {
   const before = getState().active?.status === 'ready' ? getState().active.modelId : null;
   await refreshHardware();
   onProgress({ step: 'download', detail: downloadDetail });
-  await installAndTune(entry.id, (detail) => onProgress({ step: 'bench', detail: `Banc · ${detail}` }), { fromCustomJob: true });
+  await installAndTune(entry.id, (detail) => onProgress({ step: 'bench', detail: `Banc · ${detail}` }), { fromCustomJob: true, storage });
   onProgress({ step: 'iq', detail: 'Test d’intelligence' });
   setPhase(entry.id, 'iq');
   const iq = await runIq(entry.id).catch((error) => { setPhase(entry.id, null); throw error; });
@@ -185,6 +189,10 @@ async function benchAndTest(entry, onProgress, downloadDetail) {
   }
   return result;
 }
+
+// Une autre fiche installée qui se sert de la même version de Radiance.
+const sharesRadiance = (model, state = getState()) => MODELS.some((m) => m.engine === 'radiance-native' && m.id !== model.id
+  && radianceRuntimeId(m) === radianceRuntimeId(model) && state.models[m.id]?.installedAt);
 
 // Un LoRA de texte sur un modèle déjà installé : un profil à part (ses propres réglage, banc et
 // note), qui reprend les fichiers de sa base par liens physiques ; seul l'adaptateur se télécharge.
@@ -227,7 +235,8 @@ export async function deleteModel(modelId) {
   let freed = 0;
   const remove = async (target) => {
     const size = await dirSize(target);
-    await rm(target, { recursive: true, force: true });
+    // Un modèle placé sur un autre disque : ses fichiers là-bas, puis le lien (storage.mjs).
+    await removeUnit(target);
     freed += size;
   };
   if (model.engine === 'strata') {
@@ -259,6 +268,13 @@ export async function deleteModel(modelId) {
     await remove(path.join(DIRS.runtime, 'radiance'));
     const image = getState().runtimes.radiance?.image;
     if (image) await new Promise((resolve) => execFile('podman', ['rmi', '-f', image], () => resolve()));
+  } else if (model.engine === 'paiton') {
+    // Poids et caches de compilation dans models/<id> ; l'image (~36 Go) part avec eux si aucune autre
+    // fiche installée ne s'en sert.
+    await remove(path.join(DIRS.models, modelId));
+    const image = getState().runtimes.paiton?.image;
+    const shared = MODELS.some((m) => m.engine === 'paiton' && m.id !== model.id && getState().models[m.id]?.installedAt);
+    if (image && !shared) await new Promise((resolve) => execFile('podman', ['rmi', '-f', image], () => resolve()));
   } else if (model.engine === 'ink2') {
     // Les poids dans models/<id>, le moteur compilé et son venv dans runtime/ink2, pour ce seul modèle.
     await remove(path.join(DIRS.models, modelId));
@@ -271,8 +287,9 @@ export async function deleteModel(modelId) {
     await remove(path.join(DIRS.models, modelId));
     if (!MODELS.some((m) => m.engine === 'strata-inkling' && m.id !== model.id && getState().models[m.id]?.installedAt)) await remove(path.join(DIRS.runtime, 'strata-inkling'));
   } else if (model.engine === 'radiance-native') {
+    // Un moteur sert à toutes les fiches de sa version (Inkling et Qwen4) : il part avec la dernière.
     await remove(path.join(DIRS.models, modelId));
-    await remove(path.join(DIRS.runtime, 'radiance-native'));
+    if (!sharesRadiance(model)) await remove(path.join(DIRS.runtime, radianceRuntimeId(model)));
   } else if (model.engine === 'gemma-challenge') {
     // Le moteur sert aux deux fiches : seuls les poids de celle-ci partent, sauf si c'est la dernière.
     const other = MODELS.some((m) => m.engine === 'gemma-challenge' && m.id !== model.id && getState().models[m.id]?.installedAt);
@@ -288,9 +305,10 @@ export async function deleteModel(modelId) {
     if (model.engine === 'strata') delete s.runtimes[`strata-${model.strataModel}`];
     if (model.engine === 'hyperqwen') delete s.runtimes.hyperqwen;
     if (model.engine === 'radiance') delete s.runtimes.radiance;
+    if (model.engine === 'paiton' && !MODELS.some((m) => m.engine === 'paiton' && m.id !== model.id && s.models[m.id]?.installedAt)) delete s.runtimes.paiton;
     if (model.engine === 'ink2') delete s.runtimes.ink2;
     if (model.engine === 'lfm3') delete s.runtimes.lfm3;
-    if (model.engine === 'radiance-native') delete s.runtimes['radiance-native'];
+    if (model.engine === 'radiance-native' && !sharesRadiance(model, s)) delete s.runtimes[radianceRuntimeId(model)];
     if (model.engine === 'strata-inkling' && !MODELS.some((m) => m.engine === 'strata-inkling' && m.id !== model.id && s.models[m.id]?.installedAt)) delete s.runtimes['strata-inkling'];
     if (model.engine === 'gemma-challenge') {
       const runtime = s.runtimes['gemma-challenge'];

@@ -5,7 +5,7 @@ import { download } from './download.mjs';
 import { adoptLocalCopy, findLocalCopies } from './local-files.mjs';
 import { DIRS } from './paths.mjs';
 import { assess } from './planner.mjs';
-import { installGemmaChallenge, installHyperQwen, installInk2, installLfm3, installRadiance, installRadianceNative, installStrata, installStrataInkling, installStrataPack, strataInklingTokenizer } from './runtimes.mjs';
+import { installGemmaChallenge, installHyperQwen, installInk2, installLfm3, installPaiton, installRadiance, installRadianceGlimmer, installRadianceNative, installRadianceNemochonk, installStrata, installStrataInkling, installStrataPack, strataInklingTokenizer } from './runtimes.mjs';
 import { getState, update } from './state.mjs';
 
 // Fichiers d'un modèle : copies locales reprises, téléchargements vérifiés, journal d'installation.
@@ -27,12 +27,13 @@ export async function installModelFiles(model, { ggufDir: forcedDir = null } = {
   const paths = {};
   try {
     // Avant de télécharger : le fichier est peut-être déjà sur la machine (même nom, même taille).
-    if (['hyperqwen', 'radiance', 'gemma-challenge'].includes(model.engine)) {
+    if (['hyperqwen', 'radiance', 'gemma-challenge', 'paiton'].includes(model.engine)) {
       // Ni GGUF ni copie locale à reprendre : l'installeur télécharge et prépare lui-même.
       const installers = {
         hyperqwen: ['Installation de HyperQwen (vLLM) et préparation du modèle', installHyperQwen],
         radiance: ['Installation de Radiance (image vLLM pour Radeon, ~10 Go) et des poids', installRadiance],
         'gemma-challenge': ['Installation du moteur du Gemma Challenge (vLLM) et préparation du modèle', (onLog) => installGemmaChallenge(model, onLog)],
+        paiton: ['Installation de Paiton (image vLLM pour R9700, ~36 Go) et des poids (~42 Go, vérifiés)', (onLog) => installPaiton(model, onLog)],
       };
       const [label, install] = installers[model.engine];
       note(label);
@@ -108,7 +109,11 @@ export async function installModelFiles(model, { ggufDir: forcedDir = null } = {
       // Radiance natif : le serveur, ses noyaux RDNA4 et ses architectures, compilés dans la bulle.
       if (model.engine === 'radiance-native') {
         note('Compilation de Radiance (dans la bulle) : le serveur, les noyaux RDNA4 et les architectures');
-        await installRadianceNative(getState().hardware, (line) => { log(line); update((s) => { s.models[model.id].log = String(line).slice(-400); }); });
+        const onLog = (line) => { log(line); update((s) => { s.models[model.id].log = String(line).slice(-400); }); };
+        const weights = paths[model.files[0].name] ?? path.join(dir, model.files[0].name);
+        if (model.radianceBuild === 'nemochonk') await installRadianceNemochonk(getState().hardware, weights, onLog);
+        else if (model.radianceBuild === 'glimmer') await installRadianceGlimmer(getState().hardware, onLog);
+        else await installRadianceNative(getState().hardware, onLog);
       }
       // Un Flash-Next ajouté depuis Hugging Face : Strata le prépare à partir de ces fichiers.
       if (model.strataPack) {

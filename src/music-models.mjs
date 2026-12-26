@@ -50,6 +50,67 @@ export const MUSIC_MODELS = [
 
 export const musicModelById = (id) => MUSIC_MODELS.find((model) => model.id === id) ?? null;
 
+// ── Un dépôt Hugging Face ajouté (music.mjs, addMusicModel) ──
+// Deux genres de dépôts ACE-Step se reconnaissent à leur config.json :
+//   - un modèle de diffusion (AceStepConditionGenerationModel) : un réglage fin, un SFT, une variante
+//     turbo. Sa taille (hidden_size 2560 : XL, sinon 2B) choisit les composants officiels qui
+//     l'accompagnent. Un modèle de base (is_turbo faux, « base » dans le nom) prend la place du
+//     modèle de base (les pistes) ; tout autre prend celle du modèle des chansons ;
+//   - un modèle de langue 5Hz (Qwen3ForCausalLM avec les jetons audio d'ACE-Step), qui remplace le LM.
+// Le composant ajouté vit dans checkpoints/hf--<auteur>--<nom>, figé à la révision inspectée.
+// module : le code que nomme config.json (modeling_acestep_v15_<variante>), recopié depuis
+// acestep/models/ si le dépôt n'a que des poids.
+const OFFICIAL = {
+  xl: { turbo: 'acestep-v15-xl-turbo', base: 'acestep-v15-xl-base', lm: 'acestep-5Hz-lm-4B', needMiB: 25000, gigabytes: { turbo: 20, base: 20, lm: 8.4 } },
+  '2b': { turbo: 'acestep-v15-turbo', base: 'acestep-v15-base', lm: 'acestep-5Hz-lm-1.7B', needMiB: 11000, gigabytes: { turbo: 0, base: 4.5, lm: 0 } },
+};
+const MAIN_GIGABYTES = 9.5;
+export const componentName = (repo) => `hf--${repo.replace('/', '--')}`.replace(/[^\w.-]/g, '-');
+
+export async function inspectMusicRepo(repo, fetcher = fetch, { vramMiB = 0 } = {}) {
+  const headers = { 'User-Agent': 'harn' };
+  const info = await fetcher(`https://huggingface.co/api/models/${repo}?blobs=true`, { headers, signal: AbortSignal.timeout(20_000) })
+    .then((res) => (res.ok ? res.json() : Promise.reject(Object.assign(new Error(res.status === 404 ? 'Dépôt introuvable (ou privé)' : `Hugging Face a répondu ${res.status}`), { status: 400 }))));
+  const config = await fetcher(`https://huggingface.co/${repo}/resolve/${info.sha}/config.json`, { headers, signal: AbortSignal.timeout(20_000) })
+    .then((res) => (res.ok ? res.json() : {}), () => ({}));
+  const files = (info.siblings ?? []).map((f) => f.rfilename);
+  const bytes = (info.siblings ?? []).reduce((sum, file) => sum + (file.size ?? 0), 0);
+  const arch = (config.architectures ?? [])[0] ?? '';
+  const name = repo.split('/')[1].replace(/[-_]+/g, ' ');
+  // Un dépôt officiel d'ACE-Step garde son nom de composant : pas de second exemplaire sur le disque.
+  const official = /^ACE-Step\/([\w.-]+)$/.exec(repo)?.[1];
+  const component = Object.values(OFFICIAL).some((set) => [set.turbo, set.base, set.lm].includes(official)) ? official : componentName(repo);
+  const own = +(bytes / 1e9).toFixed(1);
+  let problem = null;
+  let model = null;
+  if (info.gated) problem = 'Dépôt à accès restreint : Harn ne télécharge pas ceux-là';
+  else if (!files.some((f) => /\.safetensors$/.test(f))) problem = 'Pas de poids .safetensors dans ce dépôt (un LoRA ? Harn ne sait pas encore les appliquer)';
+  else if (arch === 'AceStepConditionGenerationModel') {
+    const size = config.hidden_size === 2560 ? 'xl' : '2b';
+    const set = OFFICIAL[size];
+    const role = !config.is_turbo && /base/i.test(repo) ? 'base' : 'turbo';
+    const module = /^(modeling_acestep_v15_\w+)\./.exec(config.auto_map?.AutoModel ?? '')?.[1] ?? null;
+    const extra = Object.entries(set.gigabytes).filter(([r]) => r !== role).reduce((sum, [, gb]) => sum + gb, 0);
+    model = {
+      repo, name, kind: 'dit', size, role, turbo: config.is_turbo === true,
+      turboComponent: role === 'turbo' ? component : set.turbo, base: role === 'base' ? component : set.base, lm: set.lm,
+      sources: { [component]: { repo, revision: info.sha, module } },
+      needMiB: set.needMiB, gigabytes: Math.round(own + extra + MAIN_GIGABYTES),
+    };
+  } else if (arch === 'Qwen3ForCausalLM' && (/5hz|acestep/i.test(repo) || files.includes('added_tokens.json'))) {
+    // Le LM va avec les modèles de diffusion que la carte tient : XL à partir de 24 Go.
+    const size = vramMiB && vramMiB < 24 * 1024 ? '2b' : 'xl';
+    const set = OFFICIAL[size];
+    model = {
+      repo, name, kind: 'lm', size, role: 'lm', turbo: true, turboComponent: set.turbo, base: set.base, lm: component,
+      sources: { [component]: { repo, revision: info.sha, module: null } },
+      needMiB: set.needMiB, gigabytes: Math.round(own + set.gigabytes.turbo + set.gigabytes.base + MAIN_GIGABYTES),
+    };
+  } else problem = `Pas un modèle ACE-Step reconnu (${arch || 'config.json absent'}) : Harn prend un modèle de diffusion ACE-Step 1.5 ou un LM 5Hz`;
+  if (model) model.license = info.cardData?.license ?? null;
+  return { model, problem };
+}
+
 // Les composants d'un modèle, dépôt principal compris : ce qu'il faut sur le disque.
 export const componentsOf = (model) => [...new Set([...MAIN_COMPONENTS, model.turbo, model.base, model.lm].filter(Boolean))];
 

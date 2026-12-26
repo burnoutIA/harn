@@ -114,5 +114,5 @@ de conclusion que la mesure ne permet pas.
   de gigaoctets, et un script maladroit remplit la mémoire de la machine. La fiche et les outils
   suffisent. Ne compile pas de moteur toi-même : Harn le fait, isolé, après accord.
 - Le banc d'intelligence (paliers plancher, difficile, limite, expert, en cinq domaines) donne une
-  note commune à tous les modèles : 100 pour tous les paliers limite réussis, jusqu'à 125. Ce n'est
+  note commune à tous les modèles : 100 pour tous les paliers limite réussis, jusqu'à 125, puis 150 avec la finale (réservée aux meilleurs). Ce n'est
   pas un benchmark public, mais il départage bien.

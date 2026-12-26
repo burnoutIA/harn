@@ -40,18 +40,21 @@ function duration(seconds) {
 const modelOf = (id) => catalog.find((m) => m.id === id);
 const verdictOf = (id) => state.plan?.verdicts?.find((v) => v.id === id);
 // Note globale (mesurée ou estimée) et, pour la cible, pourquoi elle passe devant un modèle plus intelligent.
-const ratingFact = (id) => { const v = verdictOf(id); return v?.rating != null ? `<div class="fact" title="Intelligence 40 % · taille 25 % · vitesse 20 % · contexte 15 %"><b>${v.rating}</b>note globale${v.ratingMeasured ? '' : ' estimée'}</div>` : ''; };
+const ratingFact = (id) => { const v = verdictOf(id); return v?.rating != null ? `<div class="fact" title="Intelligence 60 % · taille 10 % · vitesse 15 % · contexte 15 %"><b>${v.rating}</b>note globale${v.ratingMeasured ? '' : ' estimée'}</div>` : ''; };
 const whyTarget = (id) => (state.plan?.targetWhy && state.plan.targetModel === id ? `<p class="why">${esc(state.plan.targetWhy)}</p>` : '');
 const moeOf = (model) => Boolean(model?.rating?.moe ?? (model?.sparse || model?.moe));
 const nameOf = (id) => modelOf(id)?.name ?? id;
 const iqOf = (id) => { const v = verdictOf(id); return { value: v?.intelligence ?? modelOf(id)?.quality ?? null, tested: Boolean(v?.tested) }; };
 // Même règle que le serveur : la meilleure note globale parmi les modèles installés, autre que celui en cause, qui savent manier des outils.
-const ratingOf = (id) => modelOf(id)?.rating?.score ?? state.profiles[id].iq.score * 0.4;
+const ratingOf = (id) => modelOf(id)?.rating?.score ?? state.profiles[id].iq.score * 0.6;
 const helperFor = (failedId) => Object.entries(state.profiles ?? {})
   .filter(([id, p]) => id !== failedId && state.models[id]?.installedAt && p.iq?.version === IQ_VERSION && p.iq.categories.outils.ratio >= 0.4)
   .sort(([a], [b]) => ratingOf(b) - ratingOf(a))[0]?.[0] ?? null;
 // Même version que src/iq-test.mjs : les résultats d'un ancien banc sont à refaire.
 const IQ_VERSION = 5; // = IQ_VERSION de src/iq-test.mjs (vérifié par tests/iq-test.test.mjs)
+// La note va jusqu'à 150 : 125 au test, puis 25 en finale (un projet à réparer, palier expert partout).
+const IQ_MAX = 150;
+const finalPending = (id) => { const iq = iqResult(id); return Boolean(iq && !iq.final && Object.values(iq.categories).every((c) => c.level === 'expert')); };
 const iqResult = (id) => (state.profiles[id]?.iq?.version === IQ_VERSION ? state.profiles[id].iq : null);
 // Les cinq domaines du banc d'intelligence : [clé, nom, poids dans la note].
 const CATS = [['outils', 'Outils', 35], ['code', 'Code', 25], ['raisonnement', 'Raisonnement', 20], ['contexte', 'Long contexte', 10], ['honnetete', 'Honnêteté', 10]];
@@ -522,8 +525,8 @@ function renderHero() {
 }
 
 // Petite jauge de la note globale sur les cartes des modèles, dans le style du compteur de l'accueil.
-// L'échelle va jusqu'à 110 (intelligence 125 au palier expert) ; le repère marque 100.
-const RATING_MAX = 110;
+// Le plus haut possible : intelligence 150 (finale comprise), tout le reste au maximum ; le repère marque 100.
+const RATING_MAX = 130;
 function ratingGauge(verdict) {
   if (verdict.rating == null) return '';
   const pct = Math.max(0, Math.min(100, (verdict.rating / RATING_MAX) * 100));
@@ -531,7 +534,7 @@ function ratingGauge(verdict) {
   const [x1, y1] = polar(G.start + G.sweep * at, G.r - 15);
   const [x2, y2] = polar(G.start + G.sweep * at, G.r + 15);
   const est = !verdict.ratingMeasured;
-  return `<div class="rating-gauge ${est ? 'est' : ''}" title="Note globale${est ? ' estimée' : ''} : intelligence 40 % · taille 25 % · temps de réponse 20 % · contexte 15 %">
+  return `<div class="rating-gauge ${est ? 'est' : ''}" title="Note globale${est ? ' estimée' : ''} : intelligence 60 % · taille 10 % · temps de réponse 15 % · contexte 15 %">
     <svg viewBox="0 0 200 190" aria-hidden="true">
       <path class="track" d="${arc(0, 1)}"/>
       <path class="value" d="${arc(0, 1)}" pathLength="100" stroke-dasharray="100" stroke-dashoffset="${(100 - pct).toFixed(1)}"/>
@@ -617,10 +620,10 @@ function renderTiles() {
       label: 'Intelligence',
       ok: (best.value ?? 0) <= (mine.value ?? 0),
       value: mine.value ?? '—',
-      unit: mine.tested ? '/125' : '/125 estimée',
+      unit: mine.tested ? `/${IQ_MAX}` : `/${IQ_MAX} estimée`,
       sub: (best.value ?? 0) > (mine.value ?? 0) ? `Jusqu’à ${best.value} possible sur cette machine` : 'Le plus fort possible sur cette machine',
-      // Échelle de 125 (palier expert) : la barre et le repère du meilleur possible restent dans le cadre.
-      meter: `<div class="meter"><i style="width:${Math.min(100, (mine.value ?? 0) / 1.25)}%"></i>${(best.value ?? 0) > (mine.value ?? 0) ? `<b style="left:${Math.min(100, best.value / 1.25)}%"></b>` : ''}</div>`,
+      // Échelle de 150 (finale comprise) : la barre et le repère du meilleur possible restent dans le cadre.
+      meter: `<div class="meter"><i style="width:${Math.min(100, (mine.value ?? 0) / IQ_MAX * 100)}%"></i>${(best.value ?? 0) > (mine.value ?? 0) ? `<b style="left:${Math.min(100, best.value / IQ_MAX * 100)}%"></b>` : ''}</div>`,
       target: mine.tested ? 'Banc d’intelligence Harn' : 'À confirmer par le banc d’intelligence (Réglages)',
     }),
   ].join(''));
@@ -767,7 +770,7 @@ function renderSharing() {
 function archWithoutEngine(model) {
   const arch = model.profile?.arch;
   const lists = Object.values(state.engineArchs ?? {});
-  if (!arch || ['strata', 'hyperqwen', 'radiance', 'gemma-challenge', 'ink2', 'lfm3', 'strata-inkling', 'radiance-native'].includes(model.engine) || !lists.length) return null;
+  if (!arch || ['strata', 'hyperqwen', 'radiance', 'gemma-challenge', 'ink2', 'lfm3', 'strata-inkling', 'radiance-native', 'paiton'].includes(model.engine) || !lists.length) return null;
   return lists.some((archs) => archs.includes(arch)) ? null : arch;
 }
 
@@ -831,6 +834,8 @@ function modelCard(model) {
   if (model.engine === 'strata') badges.push('<span class="badge">Grand MoE · Strata</span>');
   if (model.engine === 'hyperqwen') badges.push('<span class="badge">vLLM · HyperQwen</span>');
   if (model.engine === 'radiance') badges.push('<span class="badge" title="vLLM pour Radeon RDNA4, dans Podman">vLLM · Radiance</span>');
+  if (model.engine === 'paiton') badges.push('<span class="badge" title="vLLM + greffon et noyaux HIP d’ElioVP pour la R9700, dans Podman">vLLM · Paiton</span>');
+  if (model.radianceBuild) badges.push(`<span class="badge" title="Version de Radiance à part (${model.radianceBuild === 'glimmer' ? '2.11.0, PR #1433 et #1500, correctifs de Spizzerp' : 'PR #1394, pas encore fusionnée'}) : compilée et lancée isolée, sans réseau ni accès aux fichiers">Expérimental · isolé</span>`);
   if (model.engine === 'radiance-native') badges.push('<span class="badge" title="Moteur C++/HIP natif pour RDNA4 (StillDeadcode/radiance, PR Tangenius/radiance#1), compilé par Harn pour la carte">Radiance natif</span>');
   if (model.engine === 'strata-inkling') badges.push('<span class="badge" title="Le moteur Inkling de Strata (Niko1221/Strata) et ses packs .strata, compilé par Harn pour la carte">Strata · Inkling</span>');
   if (['ink2', 'lfm3'].includes(model.engine)) badges.push('<span class="badge" title="Moteur écrit pour ce modèle (burnoutIA/moteurs), compilé par Harn pour la carte">Moteur sur mesure</span>');
@@ -861,7 +866,7 @@ function modelCard(model) {
   if (toMeasureHere && !entry.phase && !entry.installing && !entry.tuning && !entry.waitingGpu && !archWithoutEngine(model)) action += `<button class="btn" data-action="bench" data-id="${model.id}" title="Charge le modèle et essaie plusieurs réglages : quelques minutes">Mesurer sur cette carte</button>`;
   // Un modèle que la carte ne fait pas tourner n'a rien d'autre à proposer (ni test, ni installation).
   if (unusableHere) action += '';
-  else if (entry.installedAt && !entry.phase && !entry.installing && !entry.tuning) action += archWithoutEngine(model) ? '' : `<button class="btn ghost" data-action="iq" data-id="${model.id}" ${iqRun ? 'disabled' : ''} title="${iqRun ? esc(iqRun) : 'Une à deux minutes, le modèle est chargé si besoin'}">${iqRun ? 'Banc en cours…' : iqResult(model.id) ? 'Retester l’intelligence' : 'Tester l’intelligence'}</button>`;
+  else if (entry.installedAt && !entry.phase && !entry.installing && !entry.tuning) action += archWithoutEngine(model) ? '' : `<button class="btn ghost" data-action="iq" data-id="${model.id}" ${iqRun ? 'disabled' : ''} title="${iqRun ? esc(iqRun) : 'Une à deux minutes, le modèle est chargé si besoin'}">${iqRun ? 'Banc en cours…' : iqResult(model.id) ? 'Retester l’intelligence' : 'Tester l’intelligence'}</button>` + (finalPending(model.id) && !iqRun ? `<button class="btn" data-action="iq-final" data-id="${model.id}" title="Un petit projet à réparer avec des outils, pour départager les meilleurs : jusqu’à 25 points de plus, quelques minutes">Jouer la finale</button>` : '');
   else if (!off) action = `<button class="btn ${isUpgrade ? 'violet' : ''}" data-action="install" data-id="${model.id}">${icon.bolt} Installer et régler</button>`;
 
   return `<article class="card model ${isActive ? 'active' : ''} ${isUpgrade ? 'upgrade' : ''} ${off ? 'off' : ''}">
@@ -870,10 +875,11 @@ function modelCard(model) {
     <p class="tagline">${esc(model.tagline)}</p>
     <div class="facts">
       <div title="Nombre de paramètres${moeOf(model) ? ' (tous les experts du MoE)' : ''}"><div class="k">Taille</div>${model.paramsB ? `<div class="v">${fr(model.paramsB, model.paramsB % 1 ? 1 : 0)}B${moeOf(model) ? '<small>MoE</small>' : ''}</div>` : '<div class="v est">—</div>'}</div>
-      <div><div class="k">Intelligence</div>${iqOf(model.id).value != null ? `<div class="v ${iqOf(model.id).tested ? '' : 'est'}">${iqOf(model.id).tested ? '' : '~'}${iqOf(model.id).value}<small>${iqOf(model.id).tested ? '/125' : 'estimée'}</small></div>` : '<div class="v est">à tester</div>'}</div>
+      <div><div class="k">Intelligence</div>${iqOf(model.id).value != null ? `<div class="v ${iqOf(model.id).tested ? '' : 'est'}">${iqOf(model.id).tested ? '' : '~'}${iqOf(model.id).value}<small>${iqOf(model.id).tested ? `/${IQ_MAX}` : 'estimée'}</small></div>` : '<div class="v est">à tester</div>'}</div>
       <div><div class="k">Vitesse ici</div>${speed}</div>
       <div><div class="k">Contexte ici</div><div class="v ${verdict.context && verdict.context < 102400 ? 'bad' : ''}">${verdict.context ? kTokens(verdict.context) : '—'}</div></div>
           </div>
+    ${entry.installedAt ? effortPick(model) : ''}
     ${domainStrip(model.id)}
     ${isTarget ? whyTarget(model.id) : ''}
     ${off ? `<p class="why">Pas pour cette machine : ${esc(verdict.reasons.join(', '))}.</p>` : ''}
@@ -886,6 +892,15 @@ function modelCard(model) {
       </div></div>` : ''}
     <div class="foot">${action}${(entry.installedAt || entry.error) && !entry.installing && !entry.tuning && !loading ? `<button class="btn ghost small" data-action="delete-model" data-id="${model.id}" title="Supprimer ses fichiers et ses réglages">${icon.trash} Supprimer</button>` : ''}<span class="size">${gb(model.totalBytes)}</span></div>
   </article>`;
+}
+
+// Le niveau de réflexion : réglé ici seulement, celui que demande un harnais (Copilot…) est ignoré.
+const EFFORT_LABELS = { off: 'Coupée', minimal: 'Minimale', low: 'Faible', medium: 'Moyenne', high: 'Haute', xhigh: 'Très haute', max: 'Maximale' };
+const effortValue = (model) => { const chosen = state.prefs?.effort?.[model.id]; return model.effort.choices.includes(chosen) ? chosen : model.effort.default; };
+function effortPick(model) {
+  if (!model.effort?.choices.length) return '';
+  const value = effortValue(model);
+  return `<label class="effort-pick" title="S’applique à toutes les applications, dès la prochaine requête : le niveau qu’elles demandent est ignoré"><span>Réflexion</span><select data-effort="${esc(model.id)}">${model.effort.choices.map((level) => `<option value="${esc(level)}" ${level === value ? 'selected' : ''}>${esc(EFFORT_LABELS[level] ?? level)}${level === 'off' ? '' : ` (${esc(level)})`}${level === model.effort.default ? ' · par défaut' : ''}</option>`).join('')}</select></label>`;
 }
 
 // ── Veille Hugging Face ────────────────────────────────────
@@ -953,7 +968,28 @@ function enginesSection() {
   const current = items.filter((i) => i.status === 'current');
   const ok = current.length ? `<p class="why">À jour : ${current.map((i) => esc(i.label)).join(', ')}.</p>` : '';
   const empty = !items.length ? `<p class="empty">Harn regarde une fois par jour si les moteurs installés ici ont une version plus récente.</p>` : '';
-  return `<div>${head}<div style="display:grid;gap:12px;margin-top:16px">${applying}${last}${empty}${rows ? `<div class="models">${rows}</div>` : ''}${ok}</div></div>`;
+  return `<div>${head}<div style="display:grid;gap:12px;margin-top:16px">${applying}${last}${empty}${rows ? `<div class="models">${rows}</div>` : ''}${ok}${awaitedCards()}</div></div>`;
+}
+
+// Un modèle attendu (support-watch.mjs) : où en sont les moteurs qui pourraient le servir, avant leur
+// prochaine version. Rien à installer d'ici : des liens, et ce qui a changé.
+const SUPPORT = { files: 'poids publiés', merged: 'PR fusionnée', open: 'PR ouverte', asked: 'demandé', none: 'rien encore' };
+function awaitedCards() {
+  const items = state.supportWatch?.items ?? [];
+  if (!items.length) return '';
+  const link = (url, text) => `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(text)}</a>`;
+  return `<div class="models">${items.map((m) => {
+    const engines = m.engines.map((e) => {
+      const main = e.entries?.find((x) => (e.status === 'files' ? x.kind === 'files' : e.status === 'asked' ? x.kind === 'issue' : x.kind === 'pr' && x.state === e.status));
+      return `<li>${link(main?.url ?? e.url, e.label)} : ${SUPPORT[e.status] ?? esc(e.status)}${e.error ? ` (pas de réponse : ${esc(e.error)})` : ''}</li>`;
+    }).join('');
+    const news = (m.news ?? []).slice(0, 5).map((n) => `<li>${esc(daysAgo(n.at))} : ${link(n.url, n.text)}</li>`).join('');
+    return `<article class="card">
+      <div class="title-row"><div><h3>${esc(m.label)}</h3><div class="variant">Modèle attendu · vérifié ${daysAgo(state.supportWatch.checkedAt)}</div></div></div>
+      ${news ? `<p class="why"><b>Du nouveau</b></p><ul class="why">${news}</ul>` : ''}
+      <p class="why"><b>Dans les moteurs</b></p><ul class="why">${engines}</ul>
+    </article>`;
+  }).join('')}</div>`;
 }
 
 // ── Modèles d'images ───────────────────────────────────────
@@ -1150,28 +1186,83 @@ function renderVoiceModels() {
   paint('voice-sample-langs', report.languages.map(([code, label]) => `<option value="${code}" ${code === 'French' ? 'selected' : ''}>${esc(label)}</option>`).join(''));
 }
 
+// ── Stockage des modèles ──────────────────────────────────
+// Les emplacements (models/ et des disques secondaires) et ce qui est où. Lu à l'ouverture de la vue
+// Machine, relu toutes les 5 s tant qu'un déplacement tourne.
+let storage = null;
+let storageAt = 0;
+async function loadStorage({ force = false } = {}) {
+  if (!force && Date.now() - storageAt < 5000) return storage;
+  storageAt = Date.now();
+  const report = await fetch('/api/storage').then((r) => r.json()).catch(() => null);
+  if (report?.roots) storage = report;
+  if (view === 'machine') renderStorage();
+  return storage;
+}
+const rootName = (root) => (root.main ? 'Principal (models/)' : root.dir);
+const freeText = (root) => (!root.mounted ? 'disque absent' : root.freeBytes === null ? '' : `${fr(root.freeBytes / 1e9, 0)} Go libres`);
+function renderStorage() {
+  if (!storage) return paint('storage-body', '<p class="empty">Lecture…</p>');
+  const moving = storage.units.some((u) => u.moving);
+  if (moving) setTimeout(() => loadStorage({ force: true }), 5000);
+  const mounted = storage.roots.filter((r) => r.mounted);
+  const rootRows = storage.roots.map((r) => `<div class="image-model"><div><h3>${esc(rootName(r))}${r.default ? ' <span class="badge upgrade">Par défaut</span>' : ''}${r.mounted ? '' : ' <span class="badge warn">Disque absent</span>'}</h3>
+      <p class="hint">${esc(freeText(r))}${r.totalBytes ? ` sur ${fr(r.totalBytes / 1e9, 0)} Go` : ''} · ${fr(storage.units.filter((u) => u.root === r.dir).reduce((n, u) => n + (u.bytes ?? 0), 0) / 1e9, 0)} Go de modèles</p></div>
+      <div class="acts">${r.default ? '' : `<button class="btn ghost small" data-action="storage-default" data-id="${esc(r.dir)}" title="Là où vont les installations lancées sans choix (par pi)">Par défaut</button>`}${r.main ? '' : `<button class="btn ghost small" data-action="storage-remove" data-id="${esc(r.dir)}" title="Retirer cet emplacement de Harn (le dossier reste)">${icon.trash}</button>`}</div></div>`).join('');
+  const units = [...storage.units].sort((a, b) => (b.bytes ?? 0) - (a.bytes ?? 0));
+  const unitRows = units.map((u) => {
+    const where = storage.roots.find((r) => r.dir === u.root);
+    const targets = mounted.filter((r) => r.dir !== u.root);
+    const action = u.moving ? `<span class="hint">Déplacement vers ${esc(rootName(storage.roots.find((r) => r.dir === u.moving.to) ?? { dir: u.moving.to }))}…</span>`
+      : u.missing ? '<span class="hint bad">Disque absent</span>'
+      : targets.map((r) => `<button class="btn ghost small" data-action="storage-move" data-id="${esc(u.rel)}" data-root="${esc(r.dir)}">→ ${esc(r.main ? 'principal' : r.dir.split('/').slice(-3).join('/'))}</button>`).join('');
+    return `<div class="storage-row"><div><strong>${esc(u.label)}</strong><span class="hint"> · ${u.bytes === null ? '…' : `${fr(u.bytes / 1e9, u.bytes < 1e10 ? 1 : 0)} Go`} · ${esc(where ? (where.main ? 'principal' : 'secondaire') : u.root ?? '')}</span></div><div class="acts">${action}</div></div>`;
+  }).join('');
+  paint('storage-body', `<div class="image-list">${rootRows}</div>
+    <h3 style="margin:16px 0 8px">Modèles</h3>
+    ${storage.roots.length > 1 ? '' : '<p class="hint" style="margin:0 0 8px">Ajoutez un dossier sur un autre disque (ci-dessus) : chaque modèle aura alors un bouton pour l’y déplacer.</p>'}
+    <div class="storage-units">${unitRows}</div>`);
+}
+// Avant une installation : sur quel disque ? null : le principal (ou rien à choisir) ; undefined : annulé.
+function chooseStorage(what) {
+  return loadStorage({ force: true }).then((report) => {
+    const roots = (report?.roots ?? []).filter((r) => r.mounted);
+    if (roots.length < 2) return null;
+    return new Promise((resolve) => {
+      const dialog = document.createElement('dialog');
+      dialog.className = 'storage-dialog card';
+      dialog.innerHTML = `<h3>Où installer ${esc(what)} ?</h3>
+        <div class="storage-choices">${roots.map((r) => `<button class="btn ${r.default ? 'primary' : ''}" value="${esc(r.dir)}">${esc(rootName(r))}<small>${esc(freeText(r))}</small></button>`).join('')}</div>
+        <button class="btn ghost small" value="">Annuler</button>`;
+      dialog.addEventListener('click', (event) => {
+        const b = event.target.closest('button');
+        if (!b) return;
+        dialog.close();
+        dialog.remove();
+        resolve(b.value ? b.value : undefined);
+      });
+      dialog.addEventListener('cancel', () => { dialog.remove(); resolve(undefined); });
+      document.body.append(dialog);
+      dialog.showModal();
+    });
+  });
+}
+
 // ── Musique ───────────────────────────────────────────────
 // Les modèles (ACE-Step), le dossier des morceaux, un formulaire d'essai et les derniers morceaux.
 // Le formulaire reste monté : seuls les modèles, l'état du serveur et la liste se redessinent.
 let musicCatalog = null;
 let musicCatalogKey = null;
-let musicList = null;
-let musicBusy = false;
-let musicSource = '';
+let musicAdding = null; // { url, error }
 const musicKey = () => JSON.stringify([state.music ?? null, state.runtimes?.['ace-step']?.installedAt ?? null]);
 async function loadMusicCatalog() {
   musicCatalogKey = musicKey();
-  const [report, list] = await Promise.all([
-    fetch('/api/music').then((r) => r.json()).catch(() => null),
-    fetch('/api/music/list').then((r) => r.json()).catch(() => null),
-  ]);
+  const report = await fetch('/api/music').then((r) => r.json()).catch(() => null);
   if (!report?.models) return;
   musicCatalog = report;
-  if (Array.isArray(list)) musicList = list;
   if (view === 'models') renderMusicModels();
 }
-const MUSIC_TASK_LABELS = { text2music: 'Morceau', lego: 'Piste', extract: 'Isolement', complete: 'Complément', repaint: 'Retouche', cover: 'Reprise' };
-const MUSIC_TRACK_LABELS = { vocals: 'voix', backing_vocals: 'chœurs', drums: 'batterie', bass: 'basse', guitar: 'guitare', keyboard: 'clavier', percussion: 'percussions', strings: 'cordes', synth: 'synthé', fx: 'effets', brass: 'cuivres', woodwinds: 'bois' };
+const MUSIC_TASK_LABELS = { text2music: 'un morceau', lego: 'une piste', extract: 'un isolement de piste', complete: 'un complément', repaint: 'une retouche', cover: 'une reprise' };
 function musicModelCard(m, report) {
   const working = report.running === m.id;
   const status = working ? report.status : null;
@@ -1180,13 +1271,14 @@ function musicModelCard(m, report) {
   else if (status === 'starting') badges.push('<span class="badge active">Démarre…</span>');
   else if (m.installed) badges.push('<span class="badge">Installé</span>');
   if (m.installed && report.selected === m.id) badges.push('<span class="badge upgrade" title="Celui que prend une demande sans « model »">Par défaut</span>');
+  if (m.custom) badges.push('<span class="badge">Ajouté par vous</span>');
   if (!m.measured) badges.push('<span class="badge warn" title="Mémoire estimée, pas mesurée">Pas mesuré</span>');
   else if (!m.fits) badges.push('<span class="badge warn">Plus gros que votre carte</span>');
   const action = m.installing ? `<p class="why">${esc(m.detail ?? 'Installation')}</p>`
     : m.installed ? `${working && status === 'ready' ? '<button class="btn" data-action="music-stop">Arrêter</button>' : `<button class="btn primary" data-action="music-start" data-id="${esc(m.id)}" ${report.status === 'starting' ? 'disabled' : ''}>Démarrer</button>`}
         ${report.selected === m.id ? '' : `<button class="btn ghost small" data-action="music-select" data-id="${esc(m.id)}">Par défaut</button>`}
         <button class="btn ghost small" data-action="music-delete" data-id="${esc(m.id)}" title="Supprimer ses fichiers" ${working && status === 'starting' ? 'disabled' : ''}>${icon.trash} Supprimer</button>`
-    : report.canInstall ? `<button class="btn" data-action="music-install" data-id="${esc(m.id)}">${icon.bolt} ${m.error ? 'Réessayer' : 'Installer'}</button>`
+    : report.canInstall ? `<button class="btn" data-action="music-install" data-id="${esc(m.id)}">${icon.bolt} ${m.error ? 'Réessayer' : 'Installer'}</button>${m.custom ? `<button class="btn ghost small" data-action="music-delete" data-id="${esc(m.id)}" title="Retirer de la liste">${icon.trash} Retirer</button>` : ''}`
     : '';
   return `<article class="card model ${status === 'ready' || status === 'starting' ? 'active' : ''} ${!m.installed && (!report.canInstall || !m.fits) ? 'off' : ''}">
     ${badges.length ? `<div class="badges">${badges.join('')}</div>` : ''}
@@ -1203,16 +1295,6 @@ function musicModelCard(m, report) {
     <div class="foot">${action}<span class="size">${gbFr(m.gigabytes)}</span></div>
   </article>`;
 }
-function musicRows(list) {
-  if (!list?.length) return '<p class="hint">Aucun morceau pour l’instant.</p>';
-  return list.map((x) => {
-    const what = x.task === 'text2music' ? (x.request?.caption ?? '') : `${MUSIC_TASK_LABELS[x.task] ?? x.task}${x.request?.track ? ` ${MUSIC_TRACK_LABELS[x.request.track] ?? x.request.track}` : ''}${x.request?.src_name ? ` sur ${x.request.src_name}` : ''}${x.request?.caption ? ` · ${x.request.caption}` : ''}`;
-    const metas = [x.metas?.bpm ? `${x.metas.bpm} BPM` : null, x.metas?.key, x.metas?.duration ? `${fr(x.metas.duration, 0)} s` : null, x.seconds ? `fait en ${fr(x.seconds, 0)} s` : null].filter(Boolean).join(' · ');
-    return `<div class="image-model music-row"><div><h3>${esc(x.name)}</h3><p class="hint">${esc(what.length > 180 ? `${what.slice(0, 180)}…` : what)}</p><p class="hint">${esc(metas)}</p>
-      <audio controls preload="none" src="/api/music/file/${encodeURIComponent(x.name)}"></audio></div>
-      <div class="acts"><button class="btn ghost small" data-action="music-use-source" data-id="${esc(x.name)}" title="Poser une piste sur ce morceau, l’isoler ou le compléter">Partir de celui-ci</button></div></div>`;
-  }).join('');
-}
 function renderMusicModels() {
   if (!musicCatalog || musicCatalogKey !== musicKey()) loadMusicCatalog();
   if (!musicCatalog) return paint('music-models', '<p class="empty">Lecture…</p>');
@@ -1220,12 +1302,9 @@ function renderMusicModels() {
   const installed = report.models.filter((m) => m.installed).length;
   paint('music-count', installed ? String(installed) : '');
   const failed = report.status === 'error' && report.error && !report.running ? `<p class="hint bad">${esc(report.error)}</p>` : '';
-  paint('music-models', `${failed}${report.canInstall ? '' : '<p class="hint">La musique demande Linux et une carte Nvidia ou une Radeon.</p>'}<div class="models">${report.models.map((m) => musicModelCard(m, report)).join('')}</div>`);
-  paint('music-output-current', `<p class="hint">Les morceaux vont dans <code>${esc(report.outputDir)}</code>, chacun avec un .json (la demande et ce que le modèle a choisi).</p>`);
-  const job = report.job ? `<p class="hint">${esc(report.job.who)} : ${esc(MUSIC_TASK_LABELS[report.job.task] ?? report.job.task)} en cours…</p>` : '';
-  paint('music-job', job);
-  paint('music-source', `<option value="">— aucun (nouveau morceau) —</option>${(musicList ?? []).map((x) => `<option value="${esc(x.name)}" ${x.name === musicSource ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}`);
-  paint('music-list', musicRows(musicList));
+  const job = report.job ? `<p class="hint">${esc(report.job.who)} demande ${esc(MUSIC_TASK_LABELS[report.job.task] ?? report.job.task)}…</p>` : '';
+  paint('music-add-status', musicAdding?.error ? `<p class="hint bad">${esc(musicAdding.error)}</p>` : '');
+  paint('music-models', `${failed}${job}${report.canInstall ? '' : '<p class="hint">La musique demande Linux et une carte Nvidia ou une Radeon.</p>'}<div class="models">${report.models.map((m) => musicModelCard(m, report)).join('')}</div>`);
 }
 
 // ── Combo ─────────────────────────────────────────────────
@@ -1265,7 +1344,7 @@ function comboRow(combo, where, machine) {
       <div><div class="k">Prévu</div>${b ? `<div class="v">${fr(b.usedMiB / 1024, 1)}<small>Go</small></div>` : '<div class="v est">—</div>'}</div>
       <div><div class="k">Disponible</div>${b ? `<div class="v">${fr(b.availableMiB / 1024, 1)}<small>Go</small></div>` : '<div class="v est">—</div>'}</div>
     </div>
-    <p class="why">${combo.idleMinutes ? `S’arrête après ${combo.idleMinutes} min sans requête` : 'Gardé jusqu’à son arrêt'}${b ? ` · carte de ${comboGb(b.totalMiB)}, bureau et marge déduits` : ''}</p>
+    <p class="why">${comboKeepText(combo)}${b ? ` · carte de ${comboGb(b.totalMiB)}, bureau et marge déduits` : ''}</p>
     ${combo.error ? `<div class="install-error"><p>${esc(combo.error)}</p></div>` : ''}
     <div class="foot"><button class="btn ghost" data-action="combo-stop" ${machine ? `data-id="${esc(machine)}"` : ''} title="Décharge ses deux modèles">${icon.power} ${combo.status === 'error' ? 'Effacer' : 'Arrêter'}</button></div>
   </article>`;
@@ -1296,6 +1375,12 @@ function comboOptions(choices, selected) {
   const option = (m) => `<option value="${esc(m.id)}" ${m.id === selected ? 'selected' : ''}>${m.kind === 'voice' ? '🔊 ' : ''}${esc(m.name)}</option>`;
   return `<option value="">Choisir…</option>${choices.here.length ? `<optgroup label="Ici">${choices.here.map(option).join('')}</optgroup>` : ''}${choices.machines.map((machine) => `<optgroup label="Sur ${esc(machine.name)}">${machine.models.map(option).join('')}</optgroup>`).join('')}`;
 }
+// keep : un Harn récent ; idleMinutes : une machine reliée pas encore à jour.
+const comboKeepText = (combo) => {
+  if (combo.keep === true || (combo.keep === undefined && !combo.idleMinutes)) return 'Épinglé : garde la carte jusqu’à son arrêt';
+  if (combo.keep === false) return 'Reste chargé ; cède la carte au modèle qui la demande quand il ne sert pas';
+  return `S’arrête après ${combo.idleMinutes} min sans requête`;
+};
 function renderCombo() {
   if (!comboChoicesList || comboChoicesKey !== comboKey()) loadComboChoices();
   const remote = state.comboRemote ?? [];
@@ -1311,7 +1396,7 @@ function renderCombo() {
       <select id="combo-a" aria-label="Premier modèle">${comboOptions(comboChoicesList, value('combo-a'))}</select>
       <select id="combo-b" aria-label="Second modèle">${comboOptions(comboChoicesList, value('combo-b'))}</select>
       <select id="combo-min" aria-label="Contexte minimal du texte">${[['', 'Contexte : le plus grand qui tient'], ['32768', 'Au moins 32k'], ['65536', 'Au moins 64k'], ['98304', 'Au moins 96k']].map(([v, l]) => `<option value="${v}" ${v === min ? 'selected' : ''}>${l}</option>`).join('')}</select>
-      <label class="hint"><input type="checkbox" id="combo-keep" ${keep ? 'checked' : ''}> Garder (pas d’arrêt après 15 min)</label>
+      <label class="hint"><input type="checkbox" id="combo-keep" ${keep ? 'checked' : ''}> Épingler (ne cède pas la carte aux autres modèles)</label>
       <button class="btn small" type="button" data-action="combo-plan" ${comboBusy ? 'disabled' : ''}>Prévoir</button>
       <button class="btn small primary" type="submit" ${comboBusy ? 'disabled' : ''}>${comboBusy ? 'Démarrage…' : 'Lancer'}</button>
     </form>`);
@@ -1324,7 +1409,7 @@ function comboAsked() {
   const value = (id) => document.getElementById(id)?.value ?? '';
   const models = [value('combo-a'), value('combo-b')];
   if (models.some((m) => !m)) throw new Error('Choisissez deux modèles');
-  return { models, ...(value('combo-min') ? { minContext: Number(value('combo-min')) } : {}), idleMinutes: document.getElementById('combo-keep')?.checked ? 0 : 15 };
+  return { models, ...(value('combo-min') ? { minContext: Number(value('combo-min')) } : {}), keep: document.getElementById('combo-keep')?.checked ?? false };
 }
 
 // ── Tri des modèles ─────────────────────────────────────────
@@ -1424,39 +1509,15 @@ function renderModels() {
         </form>
       </section>
 `)}
-    ${tabPanel('music', `      <p class="intro">Des morceaux avec ACE-Step : une chanson à partir d’une description (et de paroles), ou une piste d’un instrument posée sur un morceau existant. Les applications passent par <code>/v1/audio/music</code>. Le modèle de musique prend la carte le temps d’une séance (le modèle de texte est déchargé puis rechargé) et la rend après dix minutes sans rien générer.</p>
+    ${tabPanel('music', `      <p class="intro">Le modèle de musique, pour les applications : par <code>/v1/audio/music</code>, une chanson à partir d’une description (et de paroles), ou la piste d’un instrument posée sur un morceau qu’elles envoient. Harn renvoie le morceau et n’en garde rien. Le modèle prend la carte le temps d’une séance (le modèle de texte est déchargé puis rechargé) et la rend après dix minutes sans rien générer.</p>
       <div id="music-models"></div>
       <section class="card image-add">
-        <div><h3>Dossier des morceaux</h3><p>Ils s’accumulent : un disque à part convient bien. Le dossier doit exister.</p></div>
-        <div id="music-output-current"></div>
-        <form class="add-form" data-form="music-output">
-          <input id="music-output" type="text" placeholder="/chemin/vers/le/dossier (vide : data/music)" autocomplete="off" spellcheck="false">
-          <button class="btn" type="submit">Enregistrer</button>
+        <div><h3>Ajouter un modèle de musique depuis Hugging Face</h3><p>Collez l’adresse d’un dépôt ACE-Step 1.5 : un modèle de diffusion (réglage fin, SFT, variante turbo, en 2B ou XL) ou un modèle de langue 5Hz. Harn le complète avec les composants officiels de la même taille et l’installe avec le même moteur.</p></div>
+        <form class="add-form" data-form="add-music">
+          <input id="music-url" type="url" placeholder="https://huggingface.co/ACE-Step/acestep-v15-xl-sft" autocomplete="off" spellcheck="false" required>
+          <button class="btn" type="submit">Ajouter</button>
         </form>
-      </section>
-      <section class="card image-add">
-        <div><h3>Essayer</h3><p>Sans morceau de départ : un nouveau morceau. Avec un morceau de départ : une piste d’un instrument posée dessus, l’isolement d’une piste, ou un complément.</p></div>
-        <form class="music-form" data-form="music-generate">
-          <label>Morceau de départ <select id="music-source"><option value="">— aucun (nouveau morceau) —</option></select></label>
-          <label>Tâche <select id="music-task">
-            <option value="text2music">Nouveau morceau</option>
-            <option value="lego">Ajouter une piste (un instrument, accordé au reste)</option>
-            <option value="extract">Isoler une piste</option>
-            <option value="complete">Compléter avec des instruments</option>
-          </select></label>
-          <label>Instrument <select id="music-track">${['bass', 'drums', 'synth', 'keyboard', 'guitar', 'percussion', 'strings', 'fx', 'brass', 'woodwinds', 'vocals', 'backing_vocals'].map((t) => `<option value="${t}">${({ vocals: 'voix', backing_vocals: 'chœurs', drums: 'batterie', bass: 'basse', guitar: 'guitare', keyboard: 'clavier', percussion: 'percussions', strings: 'cordes', synth: 'synthé', fx: 'effets', brass: 'cuivres', woodwinds: 'bois' })[t]}</option>`).join('')}</select></label>
-          <label class="wide">Description <input id="music-caption" type="text" maxlength="512" placeholder="electro house, distorted synth bass, compressed drums, disco strings, aggressive" autocomplete="off"></label>
-          <label class="wide">Paroles <textarea id="music-lyrics" rows="4" placeholder="[Verse]&#10;…&#10;[Chorus]&#10;…  (vide : le modèle décide ; cochez Instrumental pour aucune voix)"></textarea></label>
-          <label><input id="music-instrumental" type="checkbox"> Instrumental</label>
-          <label>Tempo <input id="music-bpm" type="number" min="30" max="300" placeholder="auto"></label>
-          <label>Durée (s) <input id="music-duration" type="number" min="10" max="600" value="60"></label>
-          <button class="btn primary" type="submit">Générer</button>
-        </form>
-        <div id="music-job"></div>
-      </section>
-      <section class="card image-add">
-        <div><h3>Derniers morceaux</h3></div>
-        <div id="music-list" class="image-list"></div>
+        <div id="music-add-status"></div>
       </section>
 `)}
     ${tabPanel('combo', `      <p class="intro">Deux modèles gardés ensemble sur une même carte : un modèle de texte et la voix, ou deux modèles de texte. Harn calcule la place de chacun et le plus grand contexte qui tient, puis les charge. Tant que le combo tient, une demande qui obligerait à les décharger est refusée. Les modèles d’une autre machine reliée (« · pc2 ») font un combo sur sa carte à elle.</p>
@@ -1567,13 +1628,15 @@ function renderTuning() {
   const LEVEL = { aucun: 'aucun palier', plancher: 'plancher', difficile: 'palier difficile', limite: 'palier limite', expert: 'palier expert' };
   const VERB = { concis: 'Réflexion concise', normal: 'Réflexion normale', bavard: 'Réflexion trop longue' };
   paint('tune-iq', `<div class="view-head" style="margin-bottom:6px"><div><div class="label">Banc d’intelligence</div>
-      <p style="margin-top:6px;font-size:calc(13.5px * var(--fs))">Épreuves corrigées automatiquement en cinq domaines : outils, code, raisonnement, long contexte, honnêteté. Chaque domaine commence au palier difficile, monte au palier limite s’il le réussit, redescend au plancher sinon ; un domaine réussi en entier (100) passe au palier expert, jusqu’à 125. Une seule note pour comparer tous les modèles.</p></div>
+      <p style="margin-top:6px;font-size:calc(13.5px * var(--fs))">Épreuves corrigées automatiquement en cinq domaines : outils, code, raisonnement, long contexte, honnêteté. Chaque domaine commence au palier difficile, monte au palier limite s’il le réussit, redescend au plancher sinon ; un domaine réussi en entier (100) passe au palier expert, jusqu’à 125. Un modèle au palier expert partout joue la finale, qui départage les meilleurs : un petit projet à réparer avec des outils, jusqu’à 25 points de plus.</p></div>
       ${id ? `<button class="btn" data-action="iq" data-id="${id}" ${profileIq.iqRunning || state.active?.status !== 'ready' ? 'disabled' : ''}>${iq ? 'Relancer' : 'Lancer le banc'}</button>` : ''}</div>
     ${profileIq.iqRunning ? `<span class="pill prefill"><span class="dot"></span>${esc(profileIq.iqRunning)}</span>` : ''}
-    ${iq ? `<div class="iq-score"><span class="num">${iq.score}<small>/125</small></span><span>${iq.seconds} s · ${clock(iq.at)}</span>
-        ${modelOf(id)?.rating ? `<span class="badge" title="Intelligence 40 % · taille ${modelOf(id).rating.paramsB ?? '?'}B${modelOf(id).rating.moe ? ' MoE' : ''} 25 % · temps de réponse 20 %${modelOf(id).rating.replySeconds ? ` (${fr(modelOf(id).rating.replySeconds, 1)} s par réponse)` : ''} · contexte 15 %">Note globale ${modelOf(id).rating.score}</span>` : ''}
+    ${iq ? `<div class="iq-score"><span class="num">${iq.score}<small>/${IQ_MAX}</small></span><span>${iq.seconds} s · ${clock(iq.at)}</span>
+        ${modelOf(id)?.rating ? `<span class="badge" title="Intelligence 60 % · taille ${modelOf(id).rating.paramsB ?? '?'}B${modelOf(id).rating.moe ? ' MoE' : ''} 10 % · temps de réponse 15 %${modelOf(id).rating.finalSeconds ? ` (finale en ${fr(modelOf(id).rating.finalSeconds / 60, 1)} min)` : modelOf(id).rating.replySeconds ? ` (${fr(modelOf(id).rating.replySeconds, 1)} s par réponse)` : ''} · contexte 15 %">Note globale ${modelOf(id).rating.score}</span>` : ''}
         <span class="badge ${iq.verbosity.label === 'bavard' ? 'warn' : ''}" title="${iq.verbosity.replyTokens !== undefined ? 'Tokens par réponse au palier difficile, commun à tous les modèles' : 'Moyenne sur tout le test (ancien test : relancer pour la mesure au palier difficile)'}${iq.verbosity.truncated ? ` · ${iq.verbosity.truncated} réponse(s) coupée(s) faute de budget` : ''}">${VERB[iq.verbosity.label]} · ${fr(iq.verbosity.replyTokens ?? iq.verbosity.avgTokens)} tokens/réponse${iq.verbosity.truncated ? ` · ${iq.verbosity.truncated} coupée${iq.verbosity.truncated > 1 ? 's' : ''}` : ''}</span></div>
       <div class="iq-cats">${CATS.map(([key, label, weight]) => { const c = iq.categories[key]; return `<div class="iq-cat"><div class="top"><span>${label} <small>${weight} %</small></span><b>${c.points}/125</b></div><div class="bar"><i style="width:${c.points / 1.25}%"></i></div><div class="iq-mini">${LEVEL[c.level]}${c.tiers.plancher.played ? '' : ' · plancher acquis'}${c.tiers.expert?.played ? ` · expert ${Math.round(c.tiers.expert.ratio * 25)}/25` : ''}</div></div>`; }).join('')}</div>
+      ${iq.final ? `<div class="iq-cats">${iq.final.items.map((x) => `<div class="iq-cat" title="${fr(x.tokens)} tokens${x.turns ? `, ${x.turns} tours` : ''}${x.long ? ', réponse coupée faute de budget' : ''}"><div class="top"><span>${esc(x.theme)} <small>finale</small></span><b>${x.passed}/${x.total}</b></div><div class="bar"><i style="width:${x.score * 100}%"></i></div></div>`).join('')}</div>`
+        : finalPending(id) ? `<p class="why">Qualifié pour la finale. <button class="btn small" data-action="iq-final" data-id="${esc(id)}" ${profileIq.iqRunning ? 'disabled' : ''}>Jouer la finale</button></p>` : ''}
       <div class="iq-grid">${iq.answers.map((x) => {
         const cls = x.score >= 1 ? 'ok' : x.long ? 'long' : x.score > 0 ? 'part' : 'ko';
         const mark = x.score >= 1 ? '✓' : x.long ? '…' : x.score > 0 ? '½' : '✗';
@@ -1607,7 +1670,17 @@ function renderMachine() {
       </div>
       <aside style="display:grid;gap:20px"><section class="card" id="pi-agent"></section><section class="card" id="connect"></section></aside>
     </div>
+    <section class="card storage">
+      <div><h2>Stockage des modèles</h2><p>Un dossier sur un autre disque pour les modèles. Chacun garde son chemin dans models/ (un lien), Harn et les moteurs ne voient pas la différence. Chaque installation demande où aller ; « Déplacer » change de disque un modèle déjà là (copie vérifiée, puis l’ancienne est effacée).</p></div>
+      <form class="add-form" data-form="storage-add">
+        <input id="storage-dir" type="text" placeholder="/chemin/vers/un/dossier/models" autocomplete="off" spellcheck="false">
+        <button class="btn" type="submit">Ajouter</button>
+      </form>
+      <div id="storage-body"></div>
+    </section>
   </div>`);
+  loadStorage();
+  renderStorage();
   const hw = state.hardware;
   const plan = state.plan;
   if (hw) {
@@ -2033,8 +2106,16 @@ function go(next) {
   window.scrollTo({ top: 0 });
 }
 
-// Le morceau de départ choisi à la main reste choisi quand la liste se redessine.
-app.addEventListener('change', (event) => { if (event.target.id === 'music-source') musicSource = event.target.value; });
+app.addEventListener('change', async (event) => {
+  const select = event.target.closest('[data-effort]');
+  if (!select) return;
+  try {
+    state.prefs = (await post('/api/effort', { modelId: select.dataset.effort, level: select.value })).prefs;
+    toast('Réflexion enregistrée, pour toutes les applications');
+  } catch (error) { toast(error.message); regions.clear(); }
+  render();
+});
+
 // La voix des agents : chaque liste enregistre aussitôt. Changer de modèle reprend sa première voix.
 app.addEventListener('change', async (event) => {
   const select = event.target.closest('[data-voice-select]');
@@ -2136,41 +2217,28 @@ app.addEventListener('submit', async (event) => {
     renderVoiceModels();
     return;
   }
-  const musicOutputForm = event.target.closest('[data-form="music-output"]');
-  if (musicOutputForm) {
+  const musicAddForm = event.target.closest('[data-form="add-music"]');
+  if (musicAddForm) {
     event.preventDefault();
-    try { musicCatalog = await post('/api/music/output', { dir: musicOutputForm.querySelector('#music-output').value }); musicList = null; musicCatalogKey = null; renderMusicModels(); toast('Dossier des morceaux enregistré'); } catch (error) { toast(error.message); }
+    const input = musicAddForm.querySelector('#music-url');
+    const url = input.value.trim();
+    const where = musicCatalog?.canInstall ? await chooseStorage('ce modèle de musique') : null;
+    if (where === undefined) return;
+    musicAdding = { url };
+    try {
+      const r = await post('/api/music/add', { url, storage: where });
+      input.value = '';
+      toast(musicCatalog?.canInstall ? `${r.name} ajouté, installation en cours` : `${r.name} ajouté`);
+      musicAdding = null;
+    } catch (error) { musicAdding = { url, error: error.message }; }
+    musicCatalogKey = null;
+    renderMusicModels();
     return;
   }
-  const musicForm = event.target.closest('[data-form="music-generate"]');
-  if (musicForm) {
+  const storageForm = event.target.closest('[data-form="storage-add"]');
+  if (storageForm) {
     event.preventDefault();
-    if (musicBusy) return;
-    const val = (sel) => musicForm.querySelector(sel).value;
-    const source = val('#music-source');
-    const task = source ? val('#music-task') : 'text2music';
-    if (source && task === 'text2music') return toast('Avec un morceau de départ, choisissez une tâche (ajouter, isoler, compléter)');
-    const body = { task, caption: val('#music-caption'), format: 'flac' };
-    if (task === 'text2music') {
-      Object.assign(body, { lyrics: val('#music-lyrics'), instrumental: musicForm.querySelector('#music-instrumental').checked });
-      if (val('#music-bpm')) body.bpm = Number(val('#music-bpm'));
-      if (val('#music-duration')) body.duration = Number(val('#music-duration'));
-    } else {
-      body.src_name = source;
-      if (task === 'complete') body.tracks = [val('#music-track')]; else body.track = val('#music-track');
-    }
-    const button = musicForm.querySelector('button[type="submit"]');
-    musicBusy = true;
-    button.disabled = true;
-    toast('Génération en cours (le premier morceau charge le modèle : une demi-minute de plus)');
-    try {
-      const made = await post('/api/music/generate', body);
-      musicSource = '';
-      musicList = null;
-      musicCatalogKey = null;
-      renderMusicModels();
-      toast(`${made.name} : fait en ${Math.round(made.seconds)} s`);
-    } catch (error) { toast(error.message); } finally { musicBusy = false; button.disabled = false; }
+    try { storage = await post('/api/storage/roots/add', { dir: storageForm.querySelector('#storage-dir').value }); storageForm.reset(); renderStorage(); toast('Emplacement ajouté'); } catch (error) { toast(error.message); }
     return;
   }
   const sampleForm = event.target.closest('[data-form="voice-sample"]');
@@ -2246,13 +2314,15 @@ app.addEventListener('click', async (event) => {
     if (action === 'retry') await post('/api/setup/start');
     if (action === 'install') {
       if (pending.has(id) || busyModels().includes(id)) return toast('Déjà en cours : suivez-la dans « En cours »');
+      const where = await chooseStorage(nameOf(id));
+      if (where === undefined) return;
       pending.set(id, { label: nameOf(id), since: Date.now(), model: id });
       render();
-      try { await post(`/api/models/${id}/install`); } catch (error) { pending.delete(id); render(); throw error; }
+      try { await post(`/api/models/${id}/install`, { storage: where }); } catch (error) { pending.delete(id); render(); throw error; }
       toast('Installation lancée · suivi dans « En cours », votre IA reste disponible');
     }
     if (action === 'favorite') { const r = await post(`/api/models/${id}/favorite`); toast(r.favorite ? `${nameOf(id)} est le modèle par défaut` : 'Plus de modèle par défaut'); }
-    if (action === 'image-install') { await post(`/api/images/${id}/install`); toast('Installation du modèle d’images'); }
+    if (action === 'image-install') { const where = await chooseStorage('ce modèle d’images'); if (where === undefined) return; await post(`/api/images/${id}/install`, { storage: where }); toast('Installation du modèle d’images'); }
     if (action === 'image-delete') {
       if (!confirm('Supprimer ce modèle d’images et ses fichiers ?')) return;
       await post(`/api/images/${id}/delete`);
@@ -2277,23 +2347,24 @@ app.addEventListener('click', async (event) => {
       toast('LoRA supprimé');
     }
     if (action === 'image-hub-check') { await post('/api/images/hub/check'); toast('Recherche de modèles d’images sur Hugging Face'); }
-    if (action === 'music-install') { await post(`/api/music/models/${id}/install`); toast('Installation du modèle de musique lancée, en arrière-plan'); }
+    if (action === 'storage-default') { storage = await post('/api/storage/default', { dir: id }); renderStorage(); toast('Emplacement par défaut enregistré'); }
+    if (action === 'storage-remove') { storage = await post('/api/storage/roots/remove', { dir: id }); renderStorage(); toast('Emplacement retiré'); }
+    if (action === 'storage-move') {
+      const unit = storage?.units.find((u) => u.rel === id);
+      if (!confirm(`Déplacer ${unit?.label ?? id} vers ${button.dataset.root} ?\n\nLes fichiers sont copiés, vérifiés, puis effacés de leur disque actuel. Le modèle reste utilisable ailleurs pendant la copie, mais pas lui.`)) return;
+      await post('/api/storage/move', { rel: id, root: button.dataset.root });
+      toast('Déplacement lancé');
+      loadStorage({ force: true });
+    }
+    if (action === 'music-install') { const where = await chooseStorage('la musique'); if (where === undefined) return; await post(`/api/music/models/${id}/install`, { storage: where }); toast('Installation du modèle de musique lancée, en arrière-plan'); }
     if (action === 'music-delete') {
-      if (!confirm('Supprimer ce modèle de musique et ses fichiers ? Les morceaux déjà faits restent.')) return;
+      if (!confirm('Supprimer ce modèle de musique et ses fichiers ?')) return;
       musicCatalog = await post(`/api/music/models/${id}/delete`); renderMusicModels(); toast('Modèle de musique supprimé');
     }
     if (action === 'music-select') { musicCatalog = await post(`/api/music/models/${id}/select`); renderMusicModels(); toast('Modèle de musique par défaut enregistré'); }
     if (action === 'music-start') { toast('Le modèle de musique démarre : une demi-minute à deux minutes'); musicCatalog = await post(`/api/music/models/${id}/start`); renderMusicModels(); toast('Musique en marche'); }
     if (action === 'music-stop') { musicCatalog = await post('/api/music/stop'); renderMusicModels(); toast('Musique arrêtée'); }
-    if (action === 'music-use-source') {
-      musicSource = id;
-      regions.delete('music-source');
-      renderMusicModels();
-      const task = document.getElementById('music-task');
-      if (task && task.value === 'text2music') task.value = 'lego';
-      document.getElementById('music-source')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }
-    if (action === 'voice-install') { await post(`/api/voice/models/${id}/install`); toast('Installation du modèle de voix lancée, en arrière-plan'); }
+    if (action === 'voice-install') { const where = await chooseStorage('ce modèle de voix'); if (where === undefined) return; await post(`/api/voice/models/${id}/install`, { storage: where }); toast('Installation du modèle de voix lancée, en arrière-plan'); }
     if (action === 'voice-delete') {
       if (!confirm('Supprimer ce modèle de voix et ses fichiers ?')) return;
       voiceCatalog = await post(`/api/voice/models/${id}/delete`); renderVoiceModels(); toast('Modèle de voix supprimé');
@@ -2312,7 +2383,7 @@ app.addEventListener('click', async (event) => {
       renderCombo();
       try {
         toast('Le combo démarre : une à trois minutes (la voix est la plus longue)');
-        await post('/api/combo/start', { models: preset.models.map((m) => m.id), ...(preset.minContext ? { minContext: preset.minContext } : {}), idleMinutes: 10 });
+        await post('/api/combo/start', { models: preset.models.map((m) => m.id), ...(preset.minContext ? { minContext: preset.minContext } : {}) });
         loadComboChoices();
       } catch (error) { toast(error.message); } finally { comboBusy = false; renderCombo(); }
     }
@@ -2346,6 +2417,7 @@ app.addEventListener('click', async (event) => {
     if (action === 'open-log') { await post(`/api/models/${id}/log`); toast('Journal ouvert'); }
     if (action === 'retry') { await post(`/api/models/${id}/retry`); toast('Nouvelle tentative'); }
     if (action === 'ask-pi') { const r = await post(`/api/models/${id}/ask-pi`); toast(`pi s’ouvre avec ${nameOf(r.helper)} pour dépanner`); }
+    if (action === 'iq-final') { await post(`/api/models/${id}/iq/finale`); toast('Finale lancée : 3 à 25 minutes selon le modèle'); }
     if (action === 'iq') { await post(`/api/models/${id}/iq`); toast('Test d’intelligence lancé'); }
     if (action === 'models-tab') return showModelTab(id);
     if (action === 'model-sort' || action === 'model-sort-dir') {
@@ -2391,9 +2463,11 @@ app.addEventListener('click', async (event) => {
 Harn le télécharge, le règle pour votre carte et teste son intelligence. Votre IA actuelle reste disponible pendant ce temps.`)) return;
       const key = `hub:${repo}:${quant}`;
       if (pending.has(key)) return toast('Déjà en cours : suivez-la dans « En cours »');
+      const where = await chooseStorage(`${repo} · ${quant}`);
+      if (where === undefined) return;
       pending.set(key, { label: `${repo} · ${quant}`, since: Date.now(), known: new Set(busyModels()) });
       renderTasks();
-      try { await post('/api/custom/install', { url: `https://huggingface.co/${repo}`, quant, mmproj: mmproj || null }); } catch (error) { pending.delete(key); renderTasks(); throw error; }
+      try { await post('/api/custom/install', { url: `https://huggingface.co/${repo}`, quant, mmproj: mmproj || null, storage: where }); } catch (error) { pending.delete(key); renderTasks(); throw error; }
       toast('Installation lancée · suivi dans « En cours »');
     }
     if (action === 'check') { const r = await post(`/api/checks/${id}/apply`); toast(r.message); }

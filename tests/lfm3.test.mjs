@@ -53,6 +53,6 @@ test('lancement : la façade OpenAI devant lfm3-engine, le GGUF là où il est',
 });
 
 test('passerelle : « none » coupe le raisonnement par enable_thinking', () => {
-  assert.equal(shapeRequest({ messages: [], reasoning_effort: 'none' }, model).chat_template_kwargs.enable_thinking, false);
+  assert.equal(shapeRequest({ messages: [] }, model, 'off').chat_template_kwargs.enable_thinking, false);
   assert.equal(shapeRequest({ messages: [] }, model).chat_template_kwargs.reasoning_effort, 'medium');
 });

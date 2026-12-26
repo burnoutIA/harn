@@ -188,6 +188,17 @@ export function assess(model, hardware) {
     if (reasons.length) return { fit: 'no', reasons };
     return finalize({ fit: 'full', reasons, context: 131072, kv: 'fp8', tps: model.evidence.tps128k });
   }
+  if (model.engine === 'paiton') {
+    // Paiton ne sert que la R9700 (PCI 1002:7551 : son image refuse toute autre carte), en image Podman
+    // sous Linux. Sa table n-gram et l'embedding restent épinglés en RAM (~25 Gio pour le serveur).
+    if (hardware.os?.platform && hardware.os.platform !== 'linux') return { fit: 'no', reasons: ['Paiton n’est installé par Harn que sous Linux'] };
+    if (gpu?.vendor !== 'amd' || !/R9700/.test(gpu.name ?? '')) reasons.push('Paiton demande une AMD Radeon AI PRO R9700');
+    if (hardware.vramGiB < model.needs.vramGiB) reasons.push(`il faut ${model.needs.vramGiB} Go de mémoire graphique (${hardware.vramGiB} ici)`);
+    if (hardware.ramGiB < model.needs.ramGiB) reasons.push(`il faut ${model.needs.ramGiB} Go de RAM (${Math.round(hardware.ramGiB)} ici)`);
+    if (hardware.podman === null) reasons.push('Paiton passe par Podman : sudo apt install podman');
+    if (reasons.length) return { fit: 'no', reasons };
+    return finalize({ fit: 'full', reasons, context: contextFor(model, hardware.vramGiB), kv: 'fp8', tps: model.evidence.tps4k });
+  }
   // Les fichiers ATX que seul llamAmpere charge : une RTX 30 sous Linux, et de quoi le compiler.
   if (model.selfTuned && model.engineOnly === 'llamampere') {
     if (hardware.os?.platform && hardware.os.platform !== 'linux') return { fit: 'no', reasons: ['llamAmpere n’est compilé par Harn que sous Linux'] };
@@ -254,7 +265,7 @@ export function assess(model, hardware) {
 // de contexte, le banc mesure à ~4k (code) et ~32k (profondeur). Le temps par token croissant à
 // peu près linéairement avec le contexte, ces deux points donnent la vitesse mesurée à 100k.
 // Borné, et seulement les modèles tout sur la carte : un partage avec la RAM suit d'autres lois.
-const familyOf = (model) => (['strata', 'prism', 'hyperqwen', 'radiance', 'gemma-challenge', 'ink2', 'lfm3', 'strata-inkling', 'radiance-native'].includes(model.engine) ? model.engine : model.moe ? 'moe' : 'dense');
+const familyOf = (model) => (['strata', 'prism', 'hyperqwen', 'radiance', 'gemma-challenge', 'ink2', 'lfm3', 'strata-inkling', 'radiance-native', 'paiton'].includes(model.engine) ? model.engine : model.moe ? 'moe' : 'dense');
 
 export function measuredAt100k(bench) {
   const arm = bench?.arms?.find((a) => a.id === bench.winner?.id);

@@ -243,7 +243,9 @@ export const MODELS = [
     vision: true,
     mtp: true,
     moe: null,
-    sampling: { temperature: 1, top_p: 0.95, top_k: 20, min_p: 0, presence_penalty: 0, repeat_penalty: 1 },
+    // presence_penalty 1,5 (conseil Qwen en réflexion) : à 0, la réflexion tournait en rond sur
+    // de longues sessions d'agent (16-20k tokens répétés, aucune réponse finale).
+    sampling: { temperature: 1, top_p: 0.95, top_k: 20, min_p: 0, presence_penalty: 1.5, repeat_penalty: 1 },
     reasoningLevels: ['low', 'medium', 'xhigh'],
     evidence: { gpu: 'RTX 3090', tps128k: 70.7, note: 'banc Harn : 128k · KV q8_0 · MTP3, intelligence 100' },
   },
@@ -463,6 +465,14 @@ export const MODELS = [
     // ~23 Gio épinglés (la table n-gram, l'embedding, les points de reprise des prompts).
     needs: { vramGiB: 30, ramGiB: 48 },
     contextByVram: [[30, 200000]],
+    // Relevés au chargement (journal du 2026-12-17) : 18,53 Gio de poids sur la carte, 10,70 Kio de cache par
+    // token. Seul dans un combo (une conversation), il laisse ~10 Gio : de quoi loger une voix.
+    cardWeightsGiB: 18.53,
+    // Dans un combo, 13,1 Gio au lieu de 22 : les experts les moins demandés passent en RAM (6,4 Gio sur 15,2
+    // restent sur la carte). Avec Qwen3-TTS 1.7B (8 000 Mio), 21 Gio en tout. R9700, 2026-12-19, température 1 :
+    // code 197-328 tok/s (280-334 tout sur la carte), prose 157-196, prompt de 19k lu à ~6 200 tok/s (9 500).
+    combo: { context: 131072, cardMiB: 13_400 },
+    kvBytesPerToken: { i8: 10_957 },
     quality: 124,
     paramsB: 35,
     reasoning: true,
@@ -473,6 +483,108 @@ export const MODELS = [
     // Le gabarit de Qwen4 ne connaît que low, high (son défaut) et xhigh ; medium devient high (passerelle).
     reasoningLevels: ['low', 'high', 'xhigh'],
     evidence: { gpu: 'AMD Radeon AI PRO R9700', tps4k: 319, note: 'Radiance 2.5.0 + 6 correctifs Spizzerp, HIP gfx1201, ROCm 10.1, KV i8, DFlash2 + copies, 200k × 4 : code ~319 tok/s, prose ~199 (température 1) ; préremplissage ~9 600 tok/s' },
+  },
+  {
+    // NemoChonk Nano 95B-A7B (Mistral, 2026-12-17) sous Radiance 2.10.1 + la PR #1394, pas encore fusionnée :
+    // une version de Radiance à part (radianceBuild, installRadianceNemochonk), compilée et lancée dans la
+    // bulle, sans toucher à celle d'Inkling et de Qwen4. Les experts restent dans leur format d'origine
+    // (MXFP4) : ~15 Gio sur la carte, le reste en RAM. Le tronc, en 16 bits dans le conteneur, est servi en
+    // 8 bits par un fichier d'appoint que Harn fabrique (rad-sidecar), comme Mistral le sert (MXFP8) : relu à
+    // chaque token, il freinait tout. Depuis le soir du 2026-12-18, la couche de sortie y est aussi : code
+    // 79-85 tok/s contre 68-72 (51-57 tout en 16 bits), prose 67-76, prompt de 17,5k lu à ~3 350 tok/s, IQ de
+    // Harn 124 (123 avant). Les projections des experts et l'indexeur en 8 bits n'ajoutent rien, MTP 3 perd.
+    // Banc de Harn : code 75, prose 68, 68 après un long contexte ; image, outil et réflexion max vérifiés.
+    id: 'nemochonk-nano-95b-a7b-radiance',
+    name: 'NemoChonk Nano 95B',
+    variant: 'MXFP4 + tronc 8 bits · MTP · Radiance',
+    tagline: 'Expérimental. Le MoE de Mistral (95B, 7B actifs) dans son 4 bits d’origine, experts partagés entre la carte et ~48 Go de RAM : 131k, ~70-80 tok/s sur une R9700.',
+    engine: 'radiance-native',
+    radianceBuild: 'nemochonk',
+    radianceArms: 'nemochonk',
+    repo: 'fernlabs/nemochonk-nano-95b-a7b-preview-native',
+    files: [
+      { name: 'nemochonk-nano-native.rad', bytes: 63_139_196_928, sha256: 'f5a6aadb1a269b41728b8ce0e8d1aca5faa22b66ff82c232a7dd7c80c8860809' },
+    ],
+    needs: { vramGiB: 30, ramGiB: 64 },
+    contextByVram: [[30, 131072]],
+    quality: 124,
+    paramsB: 95,
+    reasoning: true,
+    vision: true,
+    mtp: true,
+    moe: { experts: 512, used: 10 },
+    sampling: { temperature: 1, top_p: 1, top_k: 0, min_p: 0.005 },
+    reasoningLevels: ['low', 'high', 'max'],
+    evidence: { gpu: 'AMD Radeon AI PRO R9700', tps4k: 71, note: 'Radiance 2.10.1 + PR 1394 (8883f39), HIP gfx1201, ROCm 10.1, MXFP4, tronc et sortie 8 bits, KV bf16, MTP 2, 131k : banc 71 tok/s (code 75, prose 68, 68 en contexte long), 79-85 en code sur nos essais ; préremplissage ~3 550 tok/s ; IQ 124' },
+  },
+  {
+    // Muse Glimmer 1.5 30B (Meta, dense) sous Radiance 2.11.0, deux PR et deux correctifs (installRadianceGlimmer),
+    // une version à part (radianceBuild), compilée et lancée dans la bulle. Poids de Danielkgr : tronc en 4 bits
+    // « trellis » calibré GPTQ (IQ4R), sortie et brouillon DFlash2 en int8, vision en bf16.
+    // Mesuré le 2026-12-22 sur une R9700, mêmes questions, température 1 : code 185 tok/s, prose 51, réécriture
+    // d'un fichier 109, prompt de 23k lu à ~2 800 tok/s ; llama.cpp officiel b13586 (Vulkan, Q4_K de Meta, DFlash
+    // n=7) : 132, 47, 104 et ~1 100. IQ de Harn 124, image juste. ~10 % de plus avec un tronc à 3 bits qu'il
+    // faudrait fabriquer ici (Spizzerp), un peu moins fidèle : écarté.
+    id: 'muse-glimmer-1-5-30b-radiance',
+    name: 'Muse Glimmer 1.5 30B',
+    variant: 'IQ4R + DFlash2 · Radiance',
+    tagline: 'Le modèle dense de Meta (30B, vision) pour le code et les agents, servi par Radiance, le moteur natif RDNA4 : 200k et le brouillon DFlash2, ~185 tok/s en code et ~2 800 tok/s de lecture des prompts sur une R9700.',
+    engine: 'radiance-native',
+    radianceBuild: 'glimmer',
+    radianceArms: 'glimmer',
+    repo: 'Danielkgr/Muse-Glimmer-1.5-30B-IQ4R-Radiance',
+    files: [
+      { name: 'Muse-Glimmer-1.5-30B-IQ4R.rad', bytes: 24096296960, sha256: 'ab4b0d5df3a23d80851ef94325d73519c2d259b972a2940c7cf20bf5e6fb5a09' },
+    ],
+    // Sur une R9700 : 19,93 Gio de poids, 5,33 Gio de cache KV int8 (quatre conversations de 200k), 26,9 Gio en
+    // tout ; en RAM, l'embedding épinglé (2,5 Gio).
+    needs: { vramGiB: 30, ramGiB: 32 },
+    contextByVram: [[30, 200000]],
+    cardWeightsGiB: 19.93,
+    kvBytesPerToken: { i8: 7_153 },
+    quality: 124,
+    paramsB: 30,
+    reasoning: true,
+    vision: true,
+    mtp: true,
+    moe: null,
+    sampling: { temperature: 1, top_p: 0.95, top_k: 64, min_p: 0 },
+    reasoningLevels: ['low', 'medium', 'high', 'xhigh'],
+    // Meta : « high ou xhigh » pour le code et les agents ; xhigh (son défaut) épuise vite la réponse en réflexion.
+    reasoningDefault: 'high',
+    evidence: { gpu: 'AMD Radeon AI PRO R9700', tps4k: 185, note: 'Radiance 2.11.0 + PR 1433 et 1500, HIP gfx1201, ROCm 10.1, KV i8, DFlash2 15 en bloc, 200k : code 185 tok/s, prose 51, réécriture 109 (température 1) ; préremplissage ~2 800 tok/s ; IQ 124' },
+  },
+  {
+    // Qwen4-35B-A3B servi par Paiton r2.4 (ElioVP) : vLLM 0.29 + ROCm 10 avec leur greffon et leurs noyaux
+    // HIP pour la R9700, dans une image Podman figée (installPaiton). Poids W4A8 à eux (experts 4 bits,
+    // le reste 8 bits, format que seul Paiton charge), brouillon DFlash maison, KV fp8, préremplissage
+    // rapide (activations 8 bits, légèrement approché) ; la table n-gram et l'embedding épinglés en RAM.
+    // Mesuré le 2026-12-15 sur une R9700 (température 1, réflexion coupée) : ~380 tok/s en code, ~190 en
+    // prose, prompt de 19k lu à ~14 300 tok/s puis ~190-215 tok/s ; IQ de Harn 123 (code 117).
+    id: 'qwen4-35b-a3b-paiton',
+    name: 'Qwen4-35B-A3B',
+    variant: 'W4A8 + DFlash · Paiton',
+    tagline: 'Le MoE vision d’Alibaba (35B, 3B actifs) servi par Paiton, le vLLM d’ElioVP pour la R9700 : 262k, la vision et leur brouillon DFlash, ~380 tok/s en code et ~14 000 tok/s de lecture des prompts.',
+    engine: 'paiton',
+    paitonImage: 'qwen4-35b-a3b',
+    paitonWeights: '4bit',
+    repo: 'EliovpAI/Qwen4-35B-A3B-W4A8-Paiton-RDNA4',
+    // Les poids (~42 Go, téléchargés et vérifiés par l'image) et l'image (~36 Go), installés par
+    // installPaiton. Ce total sert au contrôle de place sur le disque.
+    files: [{ name: 'Qwen4-35B-A3B-W4A8-Paiton-RDNA4', bytes: 78_000_000_000 }],
+    // Sur une R9700 : 19,4 Gio de poids, ~6,4 Gio de cache KV fp8 (~560k tokens partagés) ; ~25 Gio de RAM
+    // pour le serveur (27 avec la vision).
+    needs: { vramGiB: 30, ramGiB: 48 },
+    contextByVram: [[30, 262144]],
+    quality: 123,
+    paramsB: 35,
+    reasoning: true,
+    vision: true,
+    mtp: true,
+    moe: { experts: 256, used: 8 },
+    sampling: { temperature: 1, top_p: 0.95, top_k: 20, min_p: 0 },
+    reasoningLevels: ['low', 'high', 'xhigh'],
+    evidence: { gpu: 'AMD Radeon AI PRO R9700', tps4k: 380, note: 'Paiton r2.4 (vLLM 0.29, ROCm 10), W4A8, DFlash, KV fp8, préremplissage rapide, 262k : code ~380 tok/s, prose ~190 (température 1) ; préremplissage ~14 300 tok/s ; IQ 123' },
   },
   {
     // Inkling 2 Mini dans le fichier ATX de JakeATX, servi par llamAmpere (RTX 30 sous Linux, compilé ici) :
@@ -732,7 +844,7 @@ export async function hfSha256(repo, file) {
 }
 // Strata (Flash-Next et Inkling), HyperQwen, Radiance, la pile du Gemma Challenge et les moteurs sur mesure (ink2, lfm3) se lancent par leurs
 // propres scripts, avec leurs propres réglages : ni recette llama-server, ni repli sur moins de contexte au chargement.
-export const ownLauncher = (model) => ['strata', 'hyperqwen', 'radiance', 'gemma-challenge', 'ink2', 'lfm3', 'strata-inkling', 'radiance-native'].includes(model.engine);
+export const ownLauncher = (model) => ['strata', 'hyperqwen', 'radiance', 'gemma-challenge', 'ink2', 'lfm3', 'strata-inkling', 'radiance-native', 'paiton'].includes(model.engine);
 export const totalBytes = (model) => model.files.reduce((sum, file) => sum + file.bytes, 0) + (model.mmproj?.bytes ?? 0);
 
 export function contextFor(model, vramGiB) {

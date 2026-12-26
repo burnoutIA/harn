@@ -36,7 +36,7 @@ test('PR exigée par la fiche : gardée, et le modèle lié à ce moteur', () =>
 
 test('Inkling : sans réflexion = reasoning_effort none, pas enable_thinking', () => {
   const entry = { id: 'x', engine: 'llama', reasoning: true, reasoningLevels: ['none', 'low', 'medium', 'high', 'xhigh'] };
-  assert.deepEqual(shapeRequest({ reasoning_effort: 'none' }, entry).chat_template_kwargs, { reasoning_effort: 'none' });
+  assert.deepEqual(shapeRequest({}, entry, 'off').chat_template_kwargs, { reasoning_effort: 'none' });
 });
 
 test('profil LoRA : la base reprise, l’adaptateur passé au moteur', () => {

@@ -1,0 +1,158 @@
+From 19ecef25190eb77d00e6504a14e7d487050c1f3c Mon Sep 17 00:00:00 2001
+From: Kezi <notkezi@proton.me>
+Date: Sat, 19 Dec 2026 20:09:40 +0100
+Subject: [PATCH 3/6] libr4d: extend attn_decode_h128_gqa16 to q_len <= 16
+ (NW=16)
+
+Muse Glimmer 1.5 uses a DFlash2 block drafter with depth 15 (16 verify
+rows per step). Previously attn_decode_h128_gqa16_{i8,bf16kv} stopped at
+q_len <= 8 (128 rows), so 16-row verify steps fell through to the 24-warp
+prefill kernel (33% idle waves, different tile/reduction order from
+single-row decode, no splits tunable or chained launches).
+
+Extend G8_MAX_DECODE_ROWS to 256 (16 waves, 512 threads, 143 VGPRs, zero
+spills, 2 WGs/WGP on gfx1201) for h128_gqa16 and add a monotone split-law
+branch for q_len * gqa > 128 in r4d_decode_splits (targeting 128 WGs, 256
+past kVerifyDeepFrom, capped at max(kVerifySplitsMin, 128 / units)) so
+multi-head/multi-sequence steps stay on the vectorised combine (<= 64
+splits) without inflating partials scratch, while preserving bit-identical
+16-row verify = 16 single-row decodes on single-head verify.
+
+Measured across 13 full-attention layers on R9700 (q_len=16, TP=2):
+- bf16 KV @ 87.2k: 1x 5.23 -> 4.17 ms (-20%), 4x 19.18 -> 15.25 ms (-20%),
+  5x 24.20 -> 18.24 ms (-25%)
+- i8 KV @ 87.2k: 1x 4.45 -> 4.31 ms, 5x 21.50 -> 20.76 ms (180k 5x:
+  45.17 -> 43.66 ms); live 5-stream step 77.17 -> 74.56 ms
+---
+ libr4d/r4d_attn_decode_h256_gqa6.hip | 12 +++++++++++-
+ libr4d/r4d_attn_paged_gqa8.hip       |  5 +++++
+ libr4d/r4d_attn_paged_h128_gqa16.hip | 14 +++++++-------
+ libr4d/r4d_rows.cpp                  |  8 ++++----
+ libr4d/r4d_selftest.cpp              |  4 ++++
+ 5 files changed, 31 insertions(+), 12 deletions(-)
+
+diff --git a/libr4d/r4d_attn_decode_h256_gqa6.hip b/libr4d/r4d_attn_decode_h256_gqa6.hip
+index 77ee5277..9abf92eb 100644
+--- a/libr4d/r4d_attn_decode_h256_gqa6.hip
++++ b/libr4d/r4d_attn_decode_h256_gqa6.hip
+@@ -1397,7 +1397,17 @@ static inline int r4d_decode_splits(const R4DArgs* a, int tile) {
+     const int units = std::max(1, a->kv_heads * a->num_seqs);
+     const int gqa = a->kv_heads > 0 ? std::max(1, a->q_heads / a->kv_heads) : 1;
+     int s = 256 / units;
+-    if (a->q_len * gqa > 32) {
++    if (a->q_len * gqa > 128) {
++        // Sixteen-wave workgroups (e.g. 16-row DFlash2 verify at gqa 16) fill a 32-WGP card at
++        // 64 workgroups (two per WGP). Target 128 workgroups (256 past kVerifyDeepFrom), capped at
++        // max(kVerifySplitsMin, 128 / units) so it stays monotone in depth for declare-time scratch
++        // sizing, matches 128 / units on single-head verify, and stays on the vectorised merge
++        // (<= 64 splits) whenever units >= 2.
++        const int depth = r4d_decode_depth(a);
++        const int hi = std::max(kVerifySplitsMin, 128 / units);
++        s = (depth > kVerifyDeepFrom ? 256 : 128) / units;
++        if (s > hi) s = hi;
++    } else if (a->q_len * gqa > 32) {
+         const int depth = r4d_decode_depth(a);
+         s = (depth > kVerifyDeepFrom ? 512 : 128) / units;
+         if (s > kVerifyDeepMax) s = kVerifyDeepMax;
+diff --git a/libr4d/r4d_attn_paged_gqa8.hip b/libr4d/r4d_attn_paged_gqa8.hip
+index aef55ab4..9971af82 100644
+--- a/libr4d/r4d_attn_paged_gqa8.hip
++++ b/libr4d/r4d_attn_paged_gqa8.hip
+@@ -329,6 +329,11 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
+     else if (nw == 1) G8_LAUNCH(1, O_V8);
+     else if (nw == 2) G8_LAUNCH(2, 0);
+     else if (nw == 3) G8_LAUNCH(3, 0);
++#if G8_MAX_DECODE_ROWS > 128
++    /* Nine to sixteen waves take sixteen (e.g. DFlash2 block_size=16 at gqa=16); a wave past
++     * the last query row computes a copy of it and stores nothing. */
++    else if (nw > 8)  G8_LAUNCH(16, 0);
++#endif
+ #if G8_MAX_DECODE_ROWS > 64
+     /* Five to eight waves take eight; a wave past the last query row computes a copy of it and
+      * stores nothing. */
+diff --git a/libr4d/r4d_attn_paged_h128_gqa16.hip b/libr4d/r4d_attn_paged_h128_gqa16.hip
+index 840bdacd..de7c63ab 100644
+--- a/libr4d/r4d_attn_paged_h128_gqa16.hip
++++ b/libr4d/r4d_attn_paged_h128_gqa16.hip
+@@ -2,18 +2,18 @@
+ // query heads over 2 KV heads) at one and two ranks. Geometry only; r4d_attn_paged_gqa8.hip is the
+ // body. The ratio changes two bounds, both stated in the row table:
+ //
+-//   decode verify width   128 / gqa = 8 (a workgroup of eight waves holds 128 (query, head) rows).
++//   decode verify width   256 / gqa = 16 (a workgroup of up to sixteen waves holds 256 (query, head) rows).
+ //   prefill block width   384 / gqa = 24 query positions.
+ //
+-// The verify width is the drafter's: LiLiCorr proposes 7, so a verify is 8 query rows. At 64
+-// rows (q_len <= 4) those rows ran the query-tiled prefill kernel while a plain decode runs this
+-// split-KV one, so no verify row was the single-row decode at its position, and greedy text with
+-// the drafter left the text without it at one and two ranks within a few hundred characters (gqa
+-// 8, four ranks, already verified here). A wave holds one query's 16 heads in both launches.
++// The verify width covers both LiLiCorr (7 drafted tokens -> 8 verify rows) and Muse Glimmer 1.5's
++// DFlash2 drafter (15 drafted tokens -> 16 verify rows). At 64 rows (q_len <= 4) or 128 rows
++// (q_len <= 8) wider verify steps fell through to the query-tiled prefill kernel (NWARPS=24,
++// 33% idle waves at q_len=16, coarse prefill split law) while a plain decode runs this split-KV
++// kernel. A wave holds one query's 16 heads in both launches.
+ //
+ // No head_dim 256 leg (R4D_ATTN_H256 0): nothing in scope is gqa 16 at 256. Page size 16.
+ #define R4D_ATTN_GQA  16
+-#define G8_MAX_DECODE_ROWS 128
++#define G8_MAX_DECODE_ROWS 256
+ #define R4D_ATTN_H128 1
+ #define R4D_ATTN_H128_SPLIT 1
+ #define R4D_ATTN_H256 0
+diff --git a/libr4d/r4d_rows.cpp b/libr4d/r4d_rows.cpp
+index 975624c2..09d2551a 100644
+--- a/libr4d/r4d_rows.cpp
++++ b/libr4d/r4d_rows.cpp
+@@ -1203,11 +1203,11 @@ static const RadConstraint cAttnPrefillH128G16Bf16[] = {
+ };
+ static const RadConstraint cAttnDecodeH128G16I8[] = {
+     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
++    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+ };
+ static const RadConstraint cAttnDecodeH128G16Bf16[] = {
+     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
++    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+ };
+ 
+ /* Key rename: libr4d writes C_IN("q_dtype","bf16") and C_IN("kv_dtype","bf16"); docs/OPS.md's
+@@ -4578,13 +4578,13 @@ ROW_DEV_NOTUNE("attn_prefill_h128_gqa16_bf16kv", "attn_paged", "attn",
+ 
+ ROW_DEV("attn_decode_h128_gqa16_i8", "attn_paged", "attn",
+     D_16,
+-    "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 128, no window",
++    "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 256, no window",
+     D_1,
+     R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G16I8, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa16_i8, r4d_rad_attn_decode_h128_gqa16_i8_scratch, nullptr, nullptr, nullptr),
+ 
+ ROW_DEV("attn_decode_h128_gqa16_bf16kv", "attn_paged", "attn",
+     D_16,
+-    "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 128, no window",
++    "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 256, no window",
+     D_7,
+     R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G16Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa16_bf16, r4d_rad_attn_decode_h128_gqa16_scratch, nullptr, nullptr, r4d_shape_attn_paged),
+ 
+diff --git a/libr4d/r4d_selftest.cpp b/libr4d/r4d_selftest.cpp
+index 239e2d84..7748d573 100644
+--- a/libr4d/r4d_selftest.cpp
++++ b/libr4d/r4d_selftest.cpp
+@@ -39409,6 +39409,8 @@ static void device_phase(const Plugin& pl) {
+             { "attn_decode_h128_gqa16_bf16kv", 128, 16, 4, "bf16", 0, 256 },
+             { "attn_decode_h128_gqa16_i8", 128, 16, 8, "i8", 0, 256 },
+             { "attn_decode_h128_gqa16_bf16kv", 128, 16, 8, "bf16", 0, 256 },
++            { "attn_decode_h128_gqa16_i8", 128, 16, 16, "i8", 0, 256 },
++            { "attn_decode_h128_gqa16_bf16kv", 128, 16, 16, "bf16", 0, 256 },
+         };
+         for (const auto& c : kNum) attn_numeric_case(pl, c.nm, c.hd, c.gqa, c.q, c.kv, c.win, c.ctx, c.bs, c.qex);
+         /* Rotated int4 and int6 caches at gqa 12 and gqa 6 (4-token pages). */
+@@ -39515,6 +39517,8 @@ static void device_phase(const Plugin& pl) {
+         for (int64_t keys : { 120, 700, 2048 }) {
+             attn_verify_bits_case(pl, "attn_decode_h128_gqa16_bf16kv", 16, "bf16", 8, keys);
+             attn_verify_bits_case(pl, "attn_decode_h128_gqa16_i8", 16, "i8", 8, keys);
++            attn_verify_bits_case(pl, "attn_decode_h128_gqa16_bf16kv", 16, "bf16", 16, keys);
++            attn_verify_bits_case(pl, "attn_decode_h128_gqa16_i8", 16, "i8", 16, keys);
+             attn_verify_bits_case(pl, "attn_decode_h128_gqa8_bf16kv", 8, "bf16", 8, keys);
+         }
+         attn_verify_sweep(pl, "attn_decode_h128_gqa16_bf16kv", 16, "bf16");

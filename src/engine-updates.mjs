@@ -10,7 +10,7 @@
 import { modelById } from './catalog.mjs';
 import { codeRef, engineSheet, ensureEngine } from './engines.mjs';
 import { github } from './github.mjs';
-import { installLlama, latestRelease, INK2, LFM3, RADIANCE_NATIVE, STRATA, STRATA_INKLING } from './runtimes.mjs';
+import { installLlama, latestRelease, INK2, LFM3, RADIANCE_GLIMMER, RADIANCE_NATIVE, STRATA, STRATA_INKLING } from './runtimes.mjs';
 import { getState, update } from './state.mjs';
 
 const EVERY_MS = 24 * 60 * 60 * 1000;
@@ -24,7 +24,7 @@ const installedModels = () => Object.entries(getState().models ?? {})
   .filter(([, entry]) => entry?.installedAt && !entry.installing)
   .map(([id]) => modelById(id)).filter(Boolean);
 const forkOf = (model) => getState().profiles?.[model.id]?.tuning?.fork ?? null;
-const OWN_ENGINES = new Set(['strata', 'strata-inkling', 'radiance-native', 'ink2', 'lfm3', 'hyperqwen', 'radiance', 'gemma-challenge', 'prism']);
+const OWN_ENGINES = new Set(['strata', 'strata-inkling', 'radiance-native', 'ink2', 'lfm3', 'hyperqwen', 'radiance', 'gemma-challenge', 'prism', 'paiton']);
 
 // Un moteur llama.cpp lit-il ce modèle : son architecture et le découpage de son tokeniseur.
 async function llamaKnows(repo, ref, model) {
@@ -89,7 +89,13 @@ const WATCHED = [
     // monter de version, c'est vérifier qu'ils s'appliquent (ou que la version les contient déjà).
     id: 'radiance-native', label: 'Radiance natif', repo: RADIANCE_NATIVE.repo, track: 'codeberg', tag: /^v\d/,
     current: () => RADIANCE_NATIVE.tag, manual: 'reposer les correctifs de src/assets/radiance-native sur la nouvelle version (ou les retirer s’ils y sont), puis changer code, tag et tree dans runtimes.mjs',
-    uses: (model) => model.engine === 'radiance-native',
+    uses: (model) => model.engine === 'radiance-native' && !model.radianceBuild,
+  },
+  {
+    // La version suivante devrait contenir la PR #1433 : les correctifs correspondants seront à retirer.
+    id: 'radiance-glimmer', label: 'Radiance (Muse Glimmer)', repo: RADIANCE_GLIMMER.repo, track: 'codeberg', tag: /^v\d/,
+    current: () => RADIANCE_GLIMMER.tag, manual: 'reposer les correctifs de src/assets/radiance-glimmer sur la nouvelle version (retirer ceux qui y sont), puis changer commit, tag et tree dans runtimes.mjs',
+    uses: (model) => model.radianceBuild === 'glimmer',
   },
   { id: 'ink2', label: 'Moteur sur mesure Inkling', repo: INK2.repo, track: 'branch', dir: 'inkling2/', code: () => INK2.code, uses: (model) => model.engine === 'ink2' },
   { id: 'lfm3', label: 'Moteur sur mesure LFM3', repo: LFM3.repo, track: 'branch', dir: 'lfm3/', code: () => LFM3.code, uses: (model) => model.engine === 'lfm3' },

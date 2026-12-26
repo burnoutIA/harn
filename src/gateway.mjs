@@ -1,8 +1,8 @@
-import { readFile } from 'node:fs/promises';
 import net from 'node:net';
 import { authorize, bearerToken, extractPathKey, fingerprint, recordUsage } from './api-keys.mjs';
 import { decideApproval } from './approvals.mjs';
 import { displayName, modelById } from './catalog.mjs';
+import { effortOf } from './effort.mjs';
 import { engineHeaders, setEngine } from './engine.mjs';
 import { engineInUse, inFlightOf } from './idle.mjs';
 import { beginRequest, endRequest, onChunk } from './metrics.mjs';
@@ -27,8 +27,8 @@ export function setVoice(api) { voice = api; }
 // Les images, pour les clients OpenAI (POST /v1/images/generations) : branchées par main.mjs.
 let images = null;
 export function setImages(api) { images = api; }
-// La musique (music.mjs) : POST /v1/audio/music, et les morceaux déjà faits. Pas de format OpenAI
-// pour la musique : celui de Harn (docs/music-api.md).
+// La musique (music.mjs) : POST /v1/audio/music, le morceau dans la réponse (Harn n'en garde rien).
+// Pas de format OpenAI pour la musique : celui de Harn (docs/music-api.md).
 let music = null;
 export function setMusic(api) { music = api; }
 // Les combos (combo.mjs, comboRequest) : deux modèles gardés ensemble sur une carte.
@@ -48,12 +48,7 @@ async function viaCombo(name, kind) {
   return member.id;
 }
 
-// Les niveaux de Qwen3.8 sont low / medium / xhigh. Le défaut du gabarit est xhigh, le plus
-// bavard : sur un run long il épuise le budget de sortie en pleine réflexion et rend une
-// réponse vide. On pose medium quand le client ne dit rien (décision du poste de référence).
-const EFFORT = { minimal: 'low', low: 'low', medium: 'medium', high: 'xhigh', xhigh: 'xhigh', max: 'xhigh' };
-
-const VLLM = new Set(['hyperqwen', 'radiance', 'gemma-challenge']);
+const VLLM = new Set(['hyperqwen', 'radiance', 'gemma-challenge', 'paiton']);
 
 // vLLM refuse (400) une requête dont prompt + max_tokens dépasse le contexte, même d'un token.
 // pi ramène max_tokens à la place qui reste d'après SA estimation du prompt, qui peut être un
@@ -81,29 +76,51 @@ export async function fitContext(endpoint, shaped) {
   return { payload: Buffer.from(JSON.stringify(fitted)), count, room };
 }
 
-export function shapeRequest(body, model) {
+// L'échantillonnage du profil l'emporte sur celui du client, quel qu'il soit, Harn compris (test
+// d'intelligence) : une température mal choisie rend le modèle moins bon. Vu avec Copilot le 14/12 :
+// la réflexion tournait en rond jusqu'à s'arrêter sans réponse (16-20k tokens répétés, 90 %+ du
+// brouillon accepté). Un modèle se mesure et s'utilise dans les conditions de son auteur.
+const CLIENT_SAMPLING = ['temperature', 'top_p', 'top_k', 'min_p', 'presence_penalty', 'frequency_penalty', 'repeat_penalty', 'repetition_penalty'];
+
+function applyProfileSampling(shaped, model) {
+  const sampling = model.sampling;
+  if (!model.reasoning || !sampling) return;
+  for (const field of CLIENT_SAMPLING) delete shaped[field];
+  // Les champs OpenAI passent partout ; top_k, min_p et la pénalité de répétition ont un nom à
+  // llama-server (les autres moteurs gardent leurs réglages de lancement).
+  const fields = ['temperature', 'top_p', 'presence_penalty'];
+  if (!VLLM.has(model.engine)) fields.push('top_k', 'min_p', 'repeat_penalty');
+  for (const field of fields) if (sampling[field] != null) shaped[field] = sampling[field];
+}
+
+// Le niveau de réflexion est celui réglé dans Harn (effort.mjs) ; celui du client est ignoré.
+export function shapeRequest(body, model, effort = effortOf(model)) {
   const shaped = { ...body, model: model.id };
-  if (model.engine !== 'strata' && model.reasoning) {
+  applyProfileSampling(shaped, model);
+  if (model.reasoning) {
     const kwargs = { ...(body.chat_template_kwargs ?? {}) };
-    const asked = body.reasoning_effort ?? body.reasoning?.effort;
-    // Les niveaux que le gabarit du modèle déclare (lus sur sa fiche) : un niveau « disabled »
-    // (Olala) coupe la réflexion à la place d'enable_thinking, et sans xhigh le plus haut est high.
+    delete kwargs.reasoning_effort;
+    delete shaped.reasoning_effort;
+    delete shaped.reasoning;
+    // enable_thinking: false dans les options du gabarit (Gerty, Sophia) coupe la réflexion :
+    // lui ajouter un effort fait refuser la conversation par le gabarit de Qwen4 (400, 2026-12-19).
+    const off = effort === 'off' || kwargs.enable_thinking === false;
     const levels = model.reasoningLevels ?? [];
-    if (asked === 'none' || asked === 'off' || asked === 'disabled') {
-      // Inkling 2 : « none » dans son échelle d'effort, enable_thinking ignoré par son gabarit.
+    if (model.engine === 'strata') {
+      // Strata lit reasoning_effort à la racine, « none » compris.
+      shaped.reasoning_effort = off ? 'none' : effort;
+      if (!off) delete kwargs.enable_thinking;
+    } else if (off) {
+      // Olala : « disabled » ; Inkling 2 : « none », enable_thinking ignoré par son gabarit.
       if (levels.includes('disabled')) kwargs.reasoning_effort = 'disabled';
       else if (levels.includes('none')) kwargs.reasoning_effort = 'none';
       else kwargs.enable_thinking = false;
-    } else if (!kwargs.reasoning_effort) {
-      let effort = EFFORT[asked] ?? 'medium';
-      if (effort === 'xhigh' && !levels.includes('xhigh') && levels.includes('high')) effort = 'high';
-      // Sans « medium » (Qwen4 : xhigh, high, low, off ; son gabarit refuse le reste et prend high par défaut).
-      if (effort === 'medium' && levels.length && !levels.includes('medium') && levels.includes('high')) effort = 'high';
+    } else {
       kwargs.reasoning_effort = effort;
+      // Paiton refuse (400) un reasoning_effort sans enable_thinking quand la réflexion est coupée par défaut.
+      if (model.engine === 'paiton') kwargs.enable_thinking ??= true;
     }
-    shaped.chat_template_kwargs = kwargs;
-    delete shaped.reasoning_effort;
-    delete shaped.reasoning;
+    if (Object.keys(kwargs).length) shaped.chat_template_kwargs = kwargs; else delete shaped.chat_template_kwargs;
   }
   // vLLM livre plusieurs tokens par morceau en décodage spéculatif (~2 avec DFlash2) : il donne le
   // compte exact dans chaque morceau, sinon le direct afficherait la moitié de la vitesse.
@@ -271,20 +288,6 @@ export async function handleV1(req, res, url, { lan = false } = {}) {
   if (req.method === 'GET' && url.pathname === '/v1/audio/voices') {
     return sendJson(res, 200, voice?.offer() ?? { installed: false, models: [], voices: [], status: null }, cors);
   }
-  // Les morceaux du dossier de la musique : la liste (avec ce que le modèle a choisi), puis chacun.
-  if (req.method === 'GET' && url.pathname.startsWith('/v1/audio/music')) {
-    if (!music) return sendJson(res, 503, { error: { message: 'Pas de musique dans ce Harn' } }, cors);
-    try {
-      if (url.pathname === '/v1/audio/music') return sendJson(res, 200, { data: await music.list({ limit: Math.min(200, Number(url.searchParams.get('limit')) || 30) }) }, cors);
-      const name = /^\/v1\/audio\/music\/files\/([^/]+)$/.exec(url.pathname)?.[1];
-      if (!name) return sendJson(res, 404, { error: { message: 'Introuvable : /v1/audio/music ou /v1/audio/music/files/<nom>' } }, cors);
-      const found = await music.file(decodeURIComponent(name));
-      res.writeHead(200, { ...cors, 'content-type': found.mime, 'content-length': found.bytes.length });
-      return res.end(found.bytes);
-    } catch (error) {
-      return sendJson(res, error.status ?? 500, { error: { message: error.message } }, cors);
-    }
-  }
   if (req.method === 'GET' && url.pathname.startsWith('/v1/models/')) {
     const found = modelsList().data.find((m) => m.id === decodeURIComponent(url.pathname.slice('/v1/models/'.length)));
     return found ? sendJson(res, 200, found, cors) : sendJson(res, 404, { error: { message: 'Modèle inconnu ou non installé', type: 'invalid_request_error' } }, cors);
@@ -348,15 +351,13 @@ export async function handleV1(req, res, url, { lan = false } = {}) {
     }
   }
 
-  // La musique : un morceau, ou une piste posée sur un morceau existant. Le serveur de musique est
+  // La musique : un morceau, ou une piste posée sur un morceau envoyé. Le serveur de musique est
   // démarré au besoin (la carte lui est prêtée) et reste chargé dix minutes pour la suite.
   if (req.method === 'POST' && url.pathname === '/v1/audio/music') {
     if (!music) return sendJson(res, 503, { error: { message: 'Pas de musique dans ce Harn' } }, cors);
     try {
-      const made = await music.generate(body ?? {}, { who: decision.key?.label ?? 'api' });
-      const { file, ...record } = made;
-      const audio = body?.return_audio === false ? null : (await readFile(file)).toString('base64');
-      return sendJson(res, 200, { ...record, url: `/v1/audio/music/files/${encodeURIComponent(made.name)}`, ...(audio ? { audio_b64: audio } : {}) }, cors);
+      const { audio, ...made } = await music.generate(body ?? {}, { who: decision.key?.label ?? 'api' });
+      return sendJson(res, 200, { ...made, audio_b64: audio.toString('base64') }, cors);
     } catch (error) {
       return sendJson(res, error.status ?? 500, { error: { message: error.message } }, cors);
     }
@@ -445,7 +446,7 @@ export async function handleV1(req, res, url, { lan = false } = {}) {
   if (getState().active?.modelId !== modelId) setEngine(modelId, { lastUse: Date.now() }, { focus: true });
   const model = modelById(modelId);
   // Seul llama-server a /slots ; les autres sont suivis par morceaux, puis par l'usage final.
-  const engine = ['strata', 'hyperqwen', 'radiance', 'gemma-challenge', 'ink2', 'lfm3', 'strata-inkling', 'radiance-native'].includes(model.engine) ? model.engine : 'llama';
+  const engine = ['strata', 'hyperqwen', 'radiance', 'gemma-challenge', 'ink2', 'lfm3', 'strata-inkling', 'radiance-native', 'paiton'].includes(model.engine) ? model.engine : 'llama';
   const shaped = generative ? shapeRequest(body, model) : null;
   return relay(req, res, {
     target: `${active.endpoint}${url.pathname}${url.search}`,

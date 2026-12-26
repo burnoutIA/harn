@@ -81,14 +81,14 @@ test('Olala : niveaux de raisonnement et échantillonnage de sa fiche', async ()
   const { shapeRequest } = await import('../src/gateway.mjs');
   const entry = buildEntry({ repo: 'OVHaiLLM/Olala-v1.0-mini-7A1B-GGUF', quant: { quant: 'Q8_0', bytes: 1, files: [] }, profile: profileFromMetadata({ meta }), card, sampling: { temperature: 0.8, top_p: 0.9, top_k: 40 } });
   assert.deepEqual([entry.sampling.temperature, entry.sampling.top_p, entry.sampling.top_k], [0.8, 0.9, 40]);
-  const effort = (body) => shapeRequest(body, entry).chat_template_kwargs;
-  assert.deepEqual(effort({ reasoning_effort: 'high' }), { reasoning_effort: 'high' });
-  assert.deepEqual(effort({ reasoning_effort: 'none' }), { reasoning_effort: 'disabled' });
-  assert.deepEqual(effort({}), { reasoning_effort: 'medium' });
+  const effort = (level) => shapeRequest({}, entry, level).chat_template_kwargs;
+  assert.deepEqual(effort('high'), { reasoning_effort: 'high' });
+  assert.deepEqual(effort('off'), { reasoning_effort: 'disabled' });
+  assert.deepEqual(effort(), { reasoning_effort: 'medium' });
   // Les autres gardent leurs niveaux (Qwen3.8 : xhigh, enable_thinking).
   const qwen = { ...entry, reasoningLevels: ['low', 'medium', 'xhigh'] };
-  assert.equal(shapeRequest({ reasoning_effort: 'high' }, qwen).chat_template_kwargs.reasoning_effort, 'xhigh');
-  assert.equal(shapeRequest({ reasoning_effort: 'off' }, qwen).chat_template_kwargs.enable_thinking, false);
+  assert.equal(shapeRequest({}, qwen, 'xhigh').chat_template_kwargs.reasoning_effort, 'xhigh');
+  assert.equal(shapeRequest({}, qwen, 'off').chat_template_kwargs.enable_thinking, false);
 });
 
 test('moteurs ajoutés : registre à part, survivent au redémarrage, orphelins isolés', async () => {

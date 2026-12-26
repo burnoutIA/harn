@@ -1,13 +1,13 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFile, link, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, link, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { download, hashFile } from './download.mjs';
 import { github } from './github.mjs';
-import { sandboxed } from './sandbox.mjs';
+import { SANDBOX_INSTALL, sandboxAvailable, sandboxed } from './sandbox.mjs';
 import { linuxPython } from './hardware.mjs';
 import { DIRS } from './paths.mjs';
 import { getState, update } from './state.mjs';
@@ -768,6 +768,45 @@ export async function installRadiance(onLog = () => {}) {
   return info;
 }
 
+// ── Paiton (ElioVP) : vLLM 0.29 + ROCm 10, un greffon et des noyaux HIP pour la R9700 ──────────
+// Une image par modèle et par version, figée par son empreinte : le moteur (greffon Apache-2.0,
+// compilateur propriétaire), le brouillon DFlash et la liste des poids avec leurs empreintes. Les
+// poids (format à eux, que seul Paiton charge) sont téléchargés par l'image elle-même
+// (--download-only, chaque fichier vérifié) dans models/<id>, monté comme son dossier de cache :
+// ils y côtoient les caches de compilation. Rien à compiler ni à installer sur la machine.
+export const PAITON_IMAGES = {
+  'qwen4-35b-a3b': {
+    image: 'ghcr.io/eliovp/paiton-vllm-plugin@sha256:691e3974f1b1cb2952cd3e0027ccb7c999a5dc2ad03466efd2e1b37d4c14d0d6',
+    tag: 'ghcr.io/eliovp/paiton-vllm-plugin:qwen4-35b-a3b-rocm10-vllm029-20261214-r2.4',
+    release: 'r2.4',
+  },
+};
+export const PAITON_ASSETS = fileURLToPath(new URL('./assets/paiton/', import.meta.url));
+
+export async function installPaiton(model, onLog = () => {}) {
+  if (!LINUX) throw new Error('Paiton n’est installé par Harn que sous Linux');
+  if (!(await run('podman', ['--version']).then(() => true, () => false))) throw new Error('Paiton demande Podman : sudo apt install podman');
+  const pinned = PAITON_IMAGES[model.paitonImage];
+  if (!pinned) throw new Error(`Pas d’image Paiton pour ${model.id}`);
+  // models/<id> : peut-être un lien vers un autre disque (storage.mjs), posé avant l'installeur.
+  const dir = path.join(DIRS.models, model.id);
+  await mkdir(dir, { recursive: true });
+  const step = (command, args) => {
+    onLog(`${command} ${args.join(' ')}`);
+    return runLogged(command, args, { cwd: dir, timeout: 4 * 3600_000 }, onLog);
+  };
+  const exists = (ref) => run('podman', ['image', 'exists', ref]).then(() => true, () => false);
+  // ~36 Go : déjà là si l'image a servi ailleurs sur la machine.
+  if (!(await exists(pinned.image))) await step('podman', ['pull', pinned.image]);
+  // Les poids : l'image reprend un téléchargement interrompu, puis vérifie chaque fichier (une seule
+  // fois : son relevé d'empreintes reste dans le dossier).
+  await step('podman', ['run', '--rm', '--security-opt', 'label=disable', '-e', 'HF_XET_HIGH_PERFORMANCE=1', '-v', `${await realpath(dir)}:/models/cache`,
+    pinned.image, '--weights', model.paitonWeights, '--download-only']);
+  const info = { kind: 'paiton', image: pinned.image, release: pinned.release, installedAt: new Date().toISOString() };
+  update((s) => { s.runtimes.paiton = info; });
+  return info;
+}
+
 // ── Moteurs sur mesure (burnoutIA/moteurs) : Inkling 2 Mini, CUDA d'origine ou HIP ─────────
 // strata-ink2 (Strata, MIT), porté sur RDNA4. Il décode Inkling ~2 fois plus vite que llama.cpp
 // sur une R9700 (67 tok/s contre 33), parce qu'il fusionne les opérations de la boucle à trois
@@ -1101,6 +1140,8 @@ export const RADIANCE_NATIVE = {
   // Les architectures que les fiches de Harn chargent.
   archs: ['inkling2', 'qwen4exp_fp8'],
 };
+// Une fiche peut demander une autre version de Radiance (radianceBuild), installée à côté sans la toucher.
+export const radianceRuntimeId = (model) => (model.radianceBuild ? `radiance-${model.radianceBuild}` : 'radiance-native');
 const RADIANCE_NATIVE_ASSETS = fileURLToPath(new URL('./assets/radiance-native/', import.meta.url));
 export const FFMPEG_DEV = ['libavformat-dev', 'libavcodec-dev', 'libavutil-dev', 'libswscale-dev', 'libswresample-dev'];
 export async function installRadianceNative(hardware, onLog = () => {}) {
@@ -1147,13 +1188,27 @@ export async function installRadianceNative(hardware, onLog = () => {}) {
       const tree = (await run('git', ['rev-parse', 'HEAD^{tree}'], { cwd: src })).stdout.trim();
       if (tree !== RADIANCE_NATIVE.tree) throw new Error(`Radiance : les sources corrigées ne sont pas celles mesurées (arbre ${tree.slice(0, 12)}, attendu ${RADIANCE_NATIVE.tree.slice(0, 12)})`);
     }
+    // 12 compilations à la fois au plus : au-delà, un fichier HIP de libr4d a été tué faute de mémoire
+    // (R9700, 122 Go de RAM, 2026-12-06).
+    await compileRadiance({ src, buildDir, target, jobs: 12 }, onLog);
+    const plugins = await Promise.all(RADIANCE_NATIVE.archs.map((arch) => built(path.join(home, 'architectures', `${arch}.so`))));
+    if (!(await built(exe)) || !plugins.every(Boolean)) throw new Error('Radiance : la compilation n’a pas produit le serveur et ses greffons');
+    await writeFile(path.join(src, '.harn-commit'), build);
+  }
+  const info = { kind: 'radiance-native', commit, tag: patched ? RADIANCE_NATIVE.tag : null, build, dir, src, exe, home,
+    builtWith: `ROCm ${ROCM.version}, ${target}`, installedAt: new Date().toISOString() };
+  update((s) => { s.runtimes['radiance-native'] = info; });
+  return info;
+}
+// Compile des sources de Radiance dans la bulle. targets : seulement ces cibles (tout sinon).
+async function compileRadiance({ src, buildDir, target, jobs, targets = [], options = [] }, onLog) {
     // Le ROCm de Harn. -isystem : les en-têtes HIP de la distribution (/usr/include/hip, ROCm 7.1 sur
     // Ubuntu 26.04) passent sinon devant et ne compilent pas (__ocml_exp10_f32).
     const rocm = await ensureRocm(onLog);
     const clang = path.join(rocm, 'llvm', 'bin');
     const configure = ['-S', src, '-B', buildDir, '-DCMAKE_BUILD_TYPE=Release', `-DRAD_GPU_TARGETS=${target}`, '-DRAD_WITH_HIP=ON', '-DRAD_WITH_FFMPEG=ON', '-DRAD_BUILD_TESTS=OFF',
       '-DCMAKE_C_COMPILER=gcc', '-DCMAKE_CXX_COMPILER=g++', `-DCMAKE_HIP_COMPILER=${path.join(clang, 'clang++')}`, `-DCMAKE_HIP_COMPILER_ROCM_ROOT=${rocm}`,
-      `-DCMAKE_HIP_FLAGS=--rocm-path=${rocm} -isystem ${path.join(rocm, 'include')}`, `-DCMAKE_CXX_FLAGS=-isystem ${path.join(rocm, 'include')}`, `-DCMAKE_PREFIX_PATH=${rocm}`];
+      `-DCMAKE_HIP_FLAGS=--rocm-path=${rocm} -isystem ${path.join(rocm, 'include')}`, `-DCMAKE_CXX_FLAGS=-isystem ${path.join(rocm, 'include')}`, `-DCMAKE_PREFIX_PATH=${rocm}`, ...options];
     const env = { ...process.env, PATH: `${path.join(rocm, 'bin')}:${clang}:${process.env.PATH}`, ROCM_PATH: rocm, HIP_PATH: rocm, HIP_PLATFORM: 'amd' };
     // Dans la bulle : le système en lecture seule, ROCm en lecture, les seules sources en écriture, sans réseau.
     const step = (args) => {
@@ -1163,17 +1218,155 @@ export async function installRadianceNative(hardware, onLog = () => {}) {
     };
     onLog(`Configuration de Radiance (HIP ${target}, ROCm ${ROCM.version}), dans la bulle`);
     await step(configure);
-    // 12 compilations à la fois au plus : au-delà, un fichier HIP de libr4d a été tué faute de mémoire
-    // (R9700, 122 Go de RAM, 2026-12-06).
     onLog('Compilation de Radiance : le serveur, les noyaux RDNA4 et les architectures (~15 min)');
-    await step(['--build', buildDir, '-j', String(Math.min(12, os.availableParallelism()))]);
-    const plugins = await Promise.all(RADIANCE_NATIVE.archs.map((arch) => built(path.join(home, 'architectures', `${arch}.so`))));
-    if (!(await built(exe)) || !plugins.every(Boolean)) throw new Error('Radiance : la compilation n’a pas produit le serveur et ses greffons');
+    await step(['--build', buildDir, '-j', String(Math.min(jobs, os.availableParallelism())), ...(targets.length ? ['--target', ...targets] : [])]);
+    return rocm;
+}
+
+// ── Radiance pour NemoChonk : la PR #1394 (hazyumps), pas encore fusionnée ──
+// Une version à part (2.10.1 et l'architecture mistrallarge5), dans son propre dossier : celle d'Inkling et
+// de Qwen4 reste la 2.5.0 corrigée. Figée à son commit et à son arbre git, compilée ET lancée dans la bulle
+// (loading.mjs) tant que personne ne l'a fusionnée. À retirer quand une version publiée la contiendra.
+export const RADIANCE_NEMOCHONK = {
+  // Le dernier commit n'est que chez l'auteur de la PR : le dépôt principal, qui l'intègre à la main, ne l'a pas.
+  repo: 'hazyumps/radiance', pr: 1394,
+  commit: '8883f39bbb5f961594788899ed03bab6a591af1f',
+  tree: 'f774d9d455fe932066bc0dcb6c101547f7e40fa3',
+  // Le serveur, cette seule architecture, les noyaux, et l'outil qui fabrique le tronc en 8 bits.
+  targets: ['radiance', 'mistrallarge5', 'libr4d', 'libavx', 'libgeneric', 'libquant', 'rad-sidecar'],
+};
+export const RADIANCE_NEMOCHONK_ASSETS = fileURLToPath(new URL('./assets/radiance-nemochonk/', import.meta.url));
+// Le tronc en 8 bits, fabriqué à côté du conteneur.
+export const nemochonkSidecar = (rad) => path.join(path.dirname(rad), 'sidecar', 'iq8r-tete.rad');
+// Celui qu'un moteur installé sait lire : avant la couche de sortie en 8 bits, il ne le notait pas.
+export const installedSidecar = (runtime, rad) => runtime.sidecar ?? path.join(path.dirname(rad), 'sidecar', 'iq8r.rad');
+export async function installRadianceNemochonk(hardware, rad, onLog = () => {}) {
+  if (!LINUX) throw new Error('Radiance n’est installé par Harn que sous Linux');
+  if (!(await sandboxAvailable())) throw new Error(`Cette version de Radiance n’est pas fusionnée : elle se compile et tourne isolée. ${SANDBOX_INSTALL}`);
+  const { commit, tree, pr, repo, targets } = RADIANCE_NEMOCHONK;
+  const dir = path.join(DIRS.runtime, 'radiance-nemochonk');
+  const src = path.join(dir, `radiance-${commit.slice(0, 12)}`);
+  const target = rdna4Target(hardware);
+  const buildDir = path.join(src, `build-${target}`);
+  const exe = path.join(buildDir, 'bin', 'radiance');
+  const home = path.join(buildDir, 'radiance_home');
+  const build = `${commit}@${target}`;
+  const built = async (file) => Boolean(await stat(file).catch(() => null));
+  let rocm = await ensureRocm(onLog);
+  if (!((await builtCommit(src)) === build && (await built(exe)))) {
+    const media = await run('pkg-config', ['--exists', 'libavformat', 'libavcodec', 'libavutil', 'libswscale', 'libswresample']).then(() => true, () => false);
+    if (!media) throw new Error(`Radiance décode les images avec FFmpeg : sudo apt install ${FFMPEG_DEV.join(' ')}`);
+    if (hardware.buildTools && !hardware.buildTools.cmake) throw new Error('Radiance se compile avec cmake : sudo apt install cmake');
+    const archive = await download({
+      id: 'runtime:radiance-nemochonk', label: `Radiance (PR #${pr}, ${commit.slice(0, 7)})`,
+      url: `https://codeberg.org/${repo}/archive/${commit}.tar.gz`,
+      dest: path.join(DIRS.downloads, `radiance-${commit.slice(0, 7)}.tar.gz`),
+    });
+    const unpacked = path.join(dir, 'radiance');
+    for (const folder of [src, unpacked]) await rm(folder, { recursive: true, force: true });
+    await extract(archive, dir);
+    await rename(unpacked, src);
+    // Les sources reçues sont bien celles essayées : leur arbre git, recalculé.
+    await run('git', ['init', '-q'], { cwd: src });
+    await run('git', ['-c', 'core.autocrlf=false', 'add', '-A', '-f'], { cwd: src, maxBuffer: 64 * 2 ** 20 });
+    const got = (await run('git', ['write-tree'], { cwd: src })).stdout.trim();
+    if (got !== tree) throw new Error(`Radiance : les sources reçues ne sont pas celles essayées (arbre ${got.slice(0, 12)}, attendu ${tree.slice(0, 12)})`);
+    // 5 à la fois : à 12, la compilation a été tuée sur la machine d'essai (2026-12-18).
+    rocm = await compileRadiance({ src, buildDir, target, jobs: 5, targets }, onLog);
+    if (!(await built(exe)) || !(await built(path.join(home, 'architectures', 'mistrallarge5.so')))) throw new Error('Radiance : la compilation n’a pas produit le serveur et son greffon');
     await writeFile(path.join(src, '.harn-commit'), build);
   }
-  const info = { kind: 'radiance-native', commit, tag: patched ? RADIANCE_NATIVE.tag : null, build, dir, src, exe, home,
+  // Le tronc en 8 bits et la couche de sortie (~3,7 Go) : écrit sous un autre nom puis renommé, une coupure ne laisse rien de faux.
+  const sidecar = nemochonkSidecar(rad);
+  if (!(await built(sidecar))) {
+    onLog('Conversion des couches communes en 8 bits (~2 min)');
+    await mkdir(path.dirname(sidecar), { recursive: true });
+    const folder = await realpath(path.dirname(sidecar));
+    const temp = path.join(folder, 'iq8r-tete.part.rad');
+    await rm(temp, { force: true });
+    const source = await realpath(rad);
+    const boxed = sandboxed(path.join(buildDir, 'bin', 'rad-sidecar'), [source, '-o', temp, '--recipe', path.join(RADIANCE_NEMOCHONK_ASSETS, 'trunk-iq8r.recipe')],
+      { readable: [src, rocm, source, RADIANCE_NEMOCHONK_ASSETS], writable: [folder], cwd: src });
+    const { command, args } = niced(boxed.command, boxed.args);
+    await runLogged(command, args, { cwd: src, env: { ...process.env, LD_LIBRARY_PATH: path.join(rocm, 'lib'), RADIANCE_HOME: home }, timeout: 60 * 60_000 }, onLog);
+    await rename(temp, path.join(folder, path.basename(sidecar)));
+  }
+  const info = { kind: 'radiance-nemochonk', commit, pr, build, dir, src, exe, home, rocm, sidecar, isolated: true,
     builtWith: `ROCm ${ROCM.version}, ${target}`, installedAt: new Date().toISOString() };
-  update((s) => { s.runtimes['radiance-native'] = info; });
+  update((s) => { s.runtimes['radiance-nemochonk'] = info; });
+  return info;
+}
+
+// ── Radiance pour Muse Glimmer 1.5 : la 2.11.0, deux PR de Radiance et deux correctifs de Spizzerp ──
+// Une version à part, dans son propre dossier : la 2.5.0 corrigée d'Inkling et de Qwen4 ne lit pas la 1.5.
+// Les PR #1433 (gabarit et canaux de la 1.5, attention derrière un long contexte) et #1500, puis la lecture
+// des réponses (Spizzerp), dans l'ordre de son build.sh. Compilée ET lancée dans la bulle. À retirer quand une
+// version publiée contiendra la #1433 (reprise à la main par l'auteur de Radiance le 2026-12-20).
+export const RADIANCE_GLIMMER = {
+  repo: 'StillDeadcode/radiance', tag: 'v2.11.0',
+  commit: '127f164786e107d2c93c7021d9711db1c06a4a43',
+  // L'arbre git après les correctifs : celui mesuré ici et par Spizzerp.
+  tree: '2dd1c9d1db3ba60f80f5fc9bf28dd2044d04cf67',
+  patches: [
+    '0001-museglimmer-support-Muse-Glimmer-1.5-template-chat-c.patch',
+    '0002-libr4d-enable-prefill-KV-split-O_PSPLIT-for-h128_gqa.patch',
+    '0003-libr4d-extend-attn_decode_h128_gqa16-to-q_len-16-NW-.patch',
+    '0004-museglimmer-set-chain_pays-RAD_CHAIN_ALWAYS-87-TP4-I.patch',
+    '0005-museglimmer-read-a-channel-header-that-names-no-reci.patch',
+    '0006-museglimmer-a-repeated-or-bare-message-after-a-heade.patch',
+  ],
+  // Les bibliothèques de noyaux des mesures ; spechub porte le tirage du brouillon (dflash_couple_propose),
+  // sans lui le modèle ne se charge pas.
+  targets: ['radiance', 'museglimmer', 'libr4d', 'spechub', 'glm', 'libref', 'libavx', 'libgeneric', 'libquant'],
+  // Deux instructions par cycle (VOPD), que Radiance coupe hors de son image : R9700, 2026-12-22, +2 % en
+  // lecture des prompts, rien en génération, mêmes réponses.
+  options: ['-DRAD_HIP_VOPD_REPEATABLE=ON'],
+};
+export const RADIANCE_GLIMMER_ASSETS = fileURLToPath(new URL('./assets/radiance-glimmer/', import.meta.url));
+export async function installRadianceGlimmer(hardware, onLog = () => {}) {
+  if (!LINUX) throw new Error('Radiance n’est installé par Harn que sous Linux');
+  if (!(await sandboxAvailable())) throw new Error(`Cette version de Radiance se compile et tourne isolée. ${SANDBOX_INSTALL}`);
+  const { commit, tree, tag, repo, patches, targets, options } = RADIANCE_GLIMMER;
+  const dir = path.join(DIRS.runtime, 'radiance-glimmer');
+  const src = path.join(dir, `radiance-${commit.slice(0, 12)}-${tree.slice(0, 8)}`);
+  const target = rdna4Target(hardware);
+  const buildDir = path.join(src, `build-${target}`);
+  const exe = path.join(buildDir, 'bin', 'radiance');
+  const home = path.join(buildDir, 'radiance_home');
+  const build = `${commit}+${tree.slice(0, 12)}@${target}`;
+  const built = async (file) => Boolean(await stat(file).catch(() => null));
+  const ready = async () => (await Promise.all([exe, ...['architectures/museglimmer.so', 'kernels/libr4d.so', 'kernels/spechub.so'].map((file) => path.join(home, file))].map(built))).every(Boolean);
+  let rocm = await ensureRocm(onLog);
+  if (!((await builtCommit(src)) === build && (await ready()))) {
+    const media = await run('pkg-config', ['--exists', 'libavformat', 'libavcodec', 'libavutil', 'libswscale', 'libswresample']).then(() => true, () => false);
+    if (!media) throw new Error(`Radiance décode les images avec FFmpeg : sudo apt install ${FFMPEG_DEV.join(' ')}`);
+    if (hardware.buildTools && !hardware.buildTools.cmake) throw new Error('Radiance se compile avec cmake : sudo apt install cmake');
+    await mkdir(dir, { recursive: true });
+    const archive = await download({
+      id: 'runtime:radiance-glimmer', label: `Radiance ${tag} (Muse Glimmer)`,
+      url: `https://codeberg.org/${repo}/archive/${commit}.tar.gz`,
+      dest: path.join(DIRS.downloads, `radiance-${commit.slice(0, 7)}.tar.gz`),
+    });
+    const unpacked = path.join(dir, 'radiance');
+    for (const folder of [src, unpacked]) await rm(folder, { recursive: true, force: true });
+    await extract(archive, dir);
+    await rename(unpacked, src);
+    // git am n'exécute rien : appliqué hors de la bulle, sur un dépôt créé pour l'occasion.
+    const git = (args) => runLogged('git', ['-c', 'user.name=harn', '-c', 'user.email=harn@localhost', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args], { cwd: src }, onLog);
+    await git(['init', '-q']);
+    await git(['add', '-A', '-f']);
+    await git(['commit', '-q', '-m', `radiance ${tag}`]);
+    onLog(`Correctifs pour Muse Glimmer 1.5 (${patches.length})`);
+    await git(['am', '-q', ...patches.map((name) => path.join(RADIANCE_GLIMMER_ASSETS, name))]);
+    const got = (await run('git', ['rev-parse', 'HEAD^{tree}'], { cwd: src })).stdout.trim();
+    if (got !== tree) throw new Error(`Radiance : les sources corrigées ne sont pas celles mesurées (arbre ${got.slice(0, 12)}, attendu ${tree.slice(0, 12)})`);
+    rocm = await compileRadiance({ src, buildDir, target, jobs: 12, targets, options }, onLog);
+    if (!(await ready())) throw new Error('Radiance : la compilation n’a pas produit le serveur et son greffon');
+    await writeFile(path.join(src, '.harn-commit'), build);
+  }
+  const info = { kind: 'radiance-glimmer', commit, tag, build, dir, src, exe, home, rocm, isolated: true,
+    builtWith: `ROCm ${ROCM.version}, ${target}`, installedAt: new Date().toISOString() };
+  update((s) => { s.runtimes['radiance-glimmer'] = info; });
   return info;
 }
 
@@ -1368,14 +1561,16 @@ export async function installVoiceContainer(onLog = () => {}) {
 }
 
 // Les poids d'un modèle de voix, à la révision donnée, par le hf du venv (ou de l'image, image).
+// dest peut être un lien vers un autre disque (storage.mjs) : on vide son contenu sans toucher au
+// lien, et le conteneur reçoit le vrai dossier (un lien n'y mènerait nulle part).
 export async function downloadVoiceWeights({ repo, revision, dest, venv, image = null }, onLog = () => {}) {
   if (await ready(dest)) return dest;
-  await rm(dest, { recursive: true, force: true });
-  await mkdir(path.dirname(dest), { recursive: true });
+  await mkdir(dest, { recursive: true });
+  for (const name of await readdir(dest)) await rm(path.join(dest, name), { recursive: true, force: true });
   const rev = revision ? ['--revision', revision] : [];
   if (image) {
-    await voiceStep(path.dirname(dest), onLog)('podman', ['run', '--rm', '-e', 'HF_XET_HIGH_PERFORMANCE=1', '-v', `${path.dirname(dest)}:/models`,
-      '--entrypoint', '/opt/vllm/bin/hf', image, 'download', repo, ...rev, '--local-dir', `/models/${path.basename(dest)}`]);
+    await voiceStep(path.dirname(dest), onLog)('podman', ['run', '--rm', '-e', 'HF_XET_HIGH_PERFORMANCE=1', '-v', `${await realpath(dest)}:/models/out`,
+      '--entrypoint', '/opt/vllm/bin/hf', image, 'download', repo, ...rev, '--local-dir', '/models/out']);
   } else {
     await voiceStep(path.dirname(dest), onLog)(path.join(venv, 'bin', 'hf'), ['download', repo, ...rev, '--local-dir', dest]);
   }

@@ -1,0 +1,22 @@
+From bffbf559a511259fca82260d1a105cc67e077b23 Mon Sep 17 00:00:00 2001
+From: pearce <stephanpearce@pm.me>
+Date: Sun, 20 Dec 2026 01:20:44 -0600
+Subject: [PATCH 4/6] museglimmer: set chain_pays = RAD_CHAIN_ALWAYS (+87% TP4
+ IQ8R DFlash2 decode)
+
+---
+ arch/museglimmer/museglimmer.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/museglimmer/museglimmer.cpp b/arch/museglimmer/museglimmer.cpp
+index 67414a8b..e7368e3c 100644
+--- a/arch/museglimmer/museglimmer.cpp
++++ b/arch/museglimmer/museglimmer.cpp
+@@ -949,6 +949,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
+  * row, so an automatic --mm-max-patches rounds to whole merged rows. */
+ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
+     if (!meta || !out) return RAD_E_INVAL;
++    out->chain_pays = RAD_CHAIN_ALWAYS;
+     if (MuseTower::present(meta)) out->enc_merge = 4;
+     /* The drafter denoises `block_size` positions, the anchor row proposes nothing. */
+     if (muse_draft_is_dflash2(meta)) {

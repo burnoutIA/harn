@@ -75,7 +75,7 @@ test('lancement : la façade OpenAI devant strata-ink2, avec la clé du moteur e
 });
 
 test('passerelle : l’effort passe dans le gabarit, « none » compris', () => {
-  assert.equal(shapeRequest({ messages: [], reasoning_effort: 'none' }, model).chat_template_kwargs.reasoning_effort, 'none');
-  assert.equal(shapeRequest({ messages: [], reasoning_effort: 'high' }, model).chat_template_kwargs.reasoning_effort, 'xhigh');
+  assert.equal(shapeRequest({ messages: [] }, model, 'off').chat_template_kwargs.reasoning_effort, 'none');
+  assert.equal(shapeRequest({ messages: [] }, model, 'high').chat_template_kwargs.reasoning_effort, 'high');
   assert.equal(shapeRequest({ messages: [] }, model).chat_template_kwargs.reasoning_effort, 'medium');
 });

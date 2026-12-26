@@ -2,7 +2,8 @@ import { modelById } from './catalog.mjs';
 import { comboText } from './combo-state.mjs';
 import { setModelQuality } from './custom-models.mjs';
 import { activationBlocker, releaseGpu, withGpu } from './gpu-queue.mjs';
-import { runIqTest } from './iq-test.mjs';
+import { qualifies } from './iq-final.mjs';
+import { IQ_VERSION, runIqTest, withFinal } from './iq-test.mjs';
 import { startingTuning } from './loading.mjs';
 import { placeAndLoad } from './placement.mjs';
 import { writeMachineFacts } from './machine-doc.mjs';
@@ -27,7 +28,7 @@ export function activate(modelId) {
       const saved = state.profiles[modelId]?.tuning;
       // Un réglage d'une version précédente (sans backend) est refait à partir des a priori.
       // HyperQwen n'a pas de backend : son réglage gagnant (MTP ou DFlash2) est repris tel quel.
-      const benched = saved?.backend || model.engine === 'strata' || (['hyperqwen', 'radiance', 'ink2', 'lfm3', 'strata-inkling', 'radiance-native'].includes(model.engine) && saved) ? saved : startingTuning(model, state.hardware);
+      const benched = saved?.backend || model.engine === 'strata' || (['hyperqwen', 'radiance', 'ink2', 'lfm3', 'strata-inkling', 'radiance-native', 'paiton'].includes(model.engine) && saved) ? saved : startingTuning(model, state.hardware);
       // Dans un combo (combo.mjs) : le réglage du banc au contexte du plan, une seule session.
       const tuning = comboText(modelId)?.tuning ?? benched;
       // Le serveur de musique garde la carte entre deux morceaux : il la rend au modèle de texte.
@@ -44,7 +45,8 @@ export function activate(modelId) {
 // L'IA locale analyse ses propres mesures et l'écrit dans le carnet de la machine.
 // Le petit test d'intelligence : sur le modèle demandé (chargé si besoin).
 const iqRuns = new Map();
-export function runIq(modelId) {
+// final : seulement la finale, pour un modèle déjà testé qui s'y qualifie.
+export function runIq(modelId, { final = false } = {}) {
   if (!iqRuns.has(modelId)) {
     iqRuns.set(modelId, withGpu(modelId, async () => {
       update((s) => { (s.profiles[modelId] ??= {}).iqRunning = 'Préparation'; });
@@ -56,7 +58,11 @@ export function runIq(modelId) {
         const engineArgs = engine.args ?? [];
         const loaded = engineArgs.includes('-c') ? Math.floor(Number(engineArgs[engineArgs.indexOf('-c') + 1]) / (engine.slots ?? 1)) : null;
         const context = loaded || getState().profiles[modelId]?.tuning?.context || 32768;
-        const result = await runIqTest(modelId, { context, onProgress: (detail) => update((s) => { s.profiles[modelId].iqRunning = detail; }) });
+        const onProgress = (detail) => update((s) => { s.profiles[modelId].iqRunning = detail; });
+        const known = getState().profiles[modelId]?.iq;
+        const result = final && known?.version === IQ_VERSION && qualifies(known.categories)
+          ? await withFinal(modelId, known, onProgress)
+          : await runIqTest(modelId, { context, onProgress });
         update((s) => { s.profiles[modelId].iq = result; s.profiles[modelId].iqRunning = null; s.profiles[modelId].iqError = null; });
         await setModelQuality(modelId, result.score);
         // Le classement des modèles dépend du score : le plan est recalculé.

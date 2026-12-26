@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { internalKey } from './api-keys.mjs';
 import { canRun, codeBlock, runTests } from './iq-code.mjs';
+import { FINAL_POINTS, playFinal, qualifies } from './iq-final.mjs';
 import { PORTS } from './paths.mjs';
 
 // Le banc d'intelligence de Harn : une note sur 100, commune à tous les modèles, en cinq
@@ -16,6 +17,9 @@ import { PORTS } from './paths.mjs';
 // Palier expert : seulement dans un domaine déjà à 100 (difficile et limite entièrement réussis),
 // 25 points de plus. La note monte ainsi jusqu'à 125 et départage les modèles qui font 100.
 //
+// Finale (iq-final.mjs) : pour un modèle au palier expert dans les cinq domaines, une épreuve d'agent qui
+// ajoute jusqu'à 25 points. La note monte ainsi jusqu'à 150. Elle peut se jouer seule, après coup.
+//
 // La longueur de réflexion n'entre pas dans la note : c'est un marqueur à part (un modèle
 // bavard n'est pas moins juste, il est plus lent à l'usage ; la note globale en tient compte via
 // le temps de réponse). Une réponse coupée faute de budget compte en revanche comme ratée.
@@ -23,7 +27,7 @@ import { PORTS } from './paths.mjs';
 export const IQ_VERSION = 5;
 export const WEIGHTS = { outils: 35, code: 25, raisonnement: 20, contexte: 10, honnetete: 10 };
 export const TIER_POINTS = { plancher: 40, difficile: 35, limite: 25, expert: 25 };
-export const MAX_SCORE = 125;
+export const MAX_SCORE = 125 + FINAL_POINTS;
 const GATE = 0.5;
 // v5 : limite 8 000 → 12 000 et expert 10 000 → 16 000. Qwen4-35B-A3B (réflexion « high ») tenait 6 000 tokens
 // sur boucle-evenements : llamAmpere fermait sa réflexion à 6 000 pour garder 2 000 à la réponse, qui sortait
@@ -482,23 +486,49 @@ export async function adaptive(play) {
 }
 
 // ── Exécution ──────────────────────────────────────────────────
-async function chat(modelId, messages, maxTokens, tools = undefined) {
+// Réponse diffusée au fil de l'eau : d'un seul bloc, la connexion au moteur est coupée au bout de cinq minutes,
+// et la finale en demande davantage. Les morceaux d'un appel d'outil sont recollés par leur index.
+export async function chat(modelId, messages, maxTokens, tools = undefined) {
   const started = Date.now();
   const response = await fetch(`http://127.0.0.1:${PORTS.app}/v1/chat/completions`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'User-Agent': 'harn-test', Authorization: `Bearer ${await internalKey()}` },
-    body: JSON.stringify({ model: modelId, messages, tools, temperature: 0, seed: 42, max_tokens: maxTokens, reasoning_effort: 'medium' }),
+    body: JSON.stringify({ model: modelId, messages, tools, temperature: 0, seed: 42, max_tokens: maxTokens, stream: true }),
   });
-  const body = await response.json();
-  if (!response.ok) throw new Error(body.error?.message ?? `HTTP ${response.status}`);
-  const choice = body.choices?.[0] ?? {};
-  return {
-    content: choice.message?.content ?? '',
-    calls: choice.message?.tool_calls ?? [],
-    truncated: choice.finish_reason === 'length',
-    tokens: body.usage?.completion_tokens ?? 0,
-    seconds: (Date.now() - started) / 1000,
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    throw new Error(body.error?.message ?? `HTTP ${response.status}`);
+  }
+  const out = { content: '', reasoning: '', calls: [], truncated: false, tokens: 0 };
+  const read = (line) => {
+    if (!line.startsWith('data:') || line.includes('[DONE]')) return;
+    const event = JSON.parse(line.slice(5));
+    if (event.error) throw new Error(event.error.message ?? String(event.error));
+    if (event.usage) out.tokens = event.usage.completion_tokens ?? out.tokens;
+    const choice = event.choices?.[0];
+    if (!choice) return;
+    if (choice.finish_reason) { out.finished = true; out.truncated = choice.finish_reason === 'length'; }
+    const delta = choice.delta ?? {};
+    out.content += delta.content ?? '';
+    out.reasoning += delta.reasoning_content ?? delta.reasoning ?? '';
+    for (const part of delta.tool_calls ?? []) {
+      const call = (out.calls[part.index ?? 0] ??= { id: '', type: 'function', function: { name: '', arguments: '' } });
+      if (part.id) call.id = part.id;
+      if (part.function?.name) call.function.name = part.function.name;
+      call.function.arguments += part.function?.arguments ?? '';
+    }
   };
+  const decoder = new TextDecoder();
+  let rest = '';
+  for await (const chunk of response.body) {
+    const lines = (rest + decoder.decode(chunk, { stream: true })).split('\n');
+    rest = lines.pop();
+    for (const line of lines) read(line.trim());
+  }
+  read((rest + decoder.decode()).trim());
+  // Flux clos sans fin de réponse : le moteur s'est arrêté en route.
+  if (!out.finished) throw new Error('Moteur injoignable : réponse interrompue');
+  return { ...out, calls: out.calls.filter(Boolean), seconds: (Date.now() - started) / 1000 };
 }
 
 const TEST_FILE = (name) => readFileSync(new URL(`./iq-bank/${name}`, import.meta.url), 'utf8');
@@ -572,7 +602,7 @@ async function runItem(modelId, item, maxTokens, env, track) {
 
 // Les réponses d'un moteur qui n'est plus là : llama-server (« server is shutting down »), Strata et vLLM
 // (« this instance is draining »), le relais de Harn (« Moteur injoignable »).
-const ENGINE_GONE = /Moteur injoignable|server is shutting down|instance is draining|ECONNREFUSED|fetch failed/i;
+const ENGINE_GONE = /Moteur injoignable|server is shutting down|instance is draining|ECONNREFUSED|ECONNRESET|terminated|fetch failed/i;
 
 export async function runIqTest(modelId, { context = 32768, onProgress = () => {} } = {}) {
   const started = Date.now();
@@ -627,7 +657,7 @@ export async function runIqTest(modelId, { context = 32768, onProgress = () => {
     label: verbosityLabel(replyTokens),
   };
 
-  return {
+  const result = {
     version: IQ_VERSION,
     at: new Date().toISOString(),
     score,
@@ -636,4 +666,14 @@ export async function runIqTest(modelId, { context = 32768, onProgress = () => {
     seconds: Math.round((Date.now() - started) / 1000),
     answers,
   };
+  // Une finale interrompue ne coûte pas le reste du test : elle pourra se jouer seule.
+  return qualifies(categories) ? withFinal(modelId, result, onProgress).catch(() => result) : result;
+}
+
+// Ajoute la finale à un test déjà passé ; la note de départ reste dans baseScore.
+export async function withFinal(modelId, iq, onProgress = () => {}) {
+  const final = await playFinal((...asked) => chat(modelId, ...asked), { onProgress, gone: ENGINE_GONE });
+  if (!final) return iq;
+  const baseScore = iq.baseScore ?? iq.score;
+  return { ...iq, baseScore, score: baseScore + final.points, final };
 }

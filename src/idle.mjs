@@ -36,7 +36,7 @@ export async function unloadIfIdle(now = Date.now()) {
   if (busyWith()) { for (const id of Object.keys(getState().engines ?? {})) lastUse.set(id, Math.max(lastUse.get(id) ?? 0, now)); return false; }
   let unloaded = false;
   for (const [modelId, engine] of Object.entries(getState().engines ?? {})) {
-    // Un modèle du combo part avec le combo entier (combo.mjs, comboIdleCheck).
+    // Un modèle du combo reste jusqu'à ce qu'on réclame la carte (combo.mjs, comboYield).
     if (engine.status !== 'ready' || comboMember(modelId)) continue;
     if (inUse(modelId)) { lastUse.set(modelId, Math.max(lastUse.get(modelId) ?? 0, now)); continue; }
     if (now - lastUseOf(modelId) < IDLE_MS) continue;

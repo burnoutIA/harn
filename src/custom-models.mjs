@@ -75,6 +75,9 @@ export async function inspectRepo(input) {
   // Le brouillon DSpark (Inkling 2 : « dspark-Inkling-2-Mini-Q8_0.gguf », 0,4 Go) : essayé au banc
   // (--spec-type draft-dspark), sur un moteur qui le connaît (PR #32218 de llama.cpp).
   const sparks = files.filter((f) => /^dspark[-_]/i.test(path.basename(f.path))).map((f) => ({ name: f.path, bytes: f.size, sha256: oid(f) }));
+  // Le brouillon DFlash livré dans le dépôt (Muse Glimmer 1.5 : « dflash-…-Q4_K.gguf », 1,9 Go). bundled :
+  // fait pour ce modèle, il est essayé au banc sur RDNA 4 aussi (levers.mjs, dflashEligible).
+  const flashes = files.filter((f) => /^dflash[-_]/i.test(path.basename(f.path))).map((f) => ({ name: f.path, bytes: f.size, sha256: oid(f), bundled: true }));
   // La table n-gram (engram) de Qwen4, rangée une fois pour toutes les quantifications (ISTA-DASLab :
   // « ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf ») : c'est le fichier 2 sur 2 de chacune, pas une quantification.
   const tables = files.filter((f) => TABLE.test(f.path)).map((f) => ({ name: f.path, bytes: f.size, sha256: oid(f) }));
@@ -162,6 +165,7 @@ export async function inspectRepo(input) {
     // Plusieurs précisions de la même tête : Q8_0 suffit à un brouillon, deux fois moins lourde que BF16.
     mtpDraft: drafts.find((d) => /Q8_0/i.test(d.name)) ?? drafts[0] ?? null,
     dspark: sparks.find((d) => /Q8_0/i.test(d.name)) ?? sparks.sort((a, b) => a.bytes - b.bytes)[0] ?? null,
+    dflash: flashes.sort((a, b) => a.bytes - b.bytes)[0] ?? null,
     readmeHints: sampling,
   };
 }
@@ -203,7 +207,7 @@ export function cardFacts(card) {
 
 // engineOnly : le seul moteur qui sert ce modèle (fiche de engines.mjs), quand les autres le chargent
 // mais répondent faux. Le banc ne lui oppose aucun autre moteur.
-export function buildEntry({ repo, quant, profile, mmproj = null, mtpDraft = null, dspark = null, sampling = null, name = null, tagline = null, strata = false, card = null, engineOnly = null }) {
+export function buildEntry({ repo, quant, profile, mmproj = null, mtpDraft = null, dspark = null, dflash = null, sampling = null, name = null, tagline = null, strata = false, card = null, engineOnly = null }) {
   const facts = cardFacts(card);
   const id = `${repo.split('/')[1]}-${quant.quant}`.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
   const bytes = quant.bytes;
@@ -222,6 +226,7 @@ export function buildEntry({ repo, quant, profile, mmproj = null, mtpDraft = nul
     mmproj: mmproj ? { repo, ...mmproj } : undefined,
     mtpDraft: mtpDraft ? { repo, ...mtpDraft } : undefined,
     dspark: dspark ? { repo, ...dspark } : undefined,
+    dflash: dflash ? { repo, ...dflash } : undefined,
     kvBytesPerToken: profile.kvBytesPerToken,
     needs: { vramGiB: 0, ramGiB: Math.ceil(weightsGiB / 2) + 8 },
     fullGpuVramGiB: +(weightsGiB + 3.8).toFixed(1),
@@ -266,6 +271,7 @@ export function buildEntry({ repo, quant, profile, mmproj = null, mtpDraft = nul
     arenaGB: +(bytes / 1e9 * 0.66).toFixed(1),
     mmproj: undefined,
     mtpDraft: undefined,
+    dflash: undefined,
     vision: false,
     mtp: true,
     sparse: true,

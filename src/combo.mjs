@@ -1,10 +1,10 @@
 import { activate } from './activation.mjs';
 import { modelById } from './catalog.mjs';
-import { comboOf, comboText, comboVoice } from './combo-state.mjs';
+import { comboOf, comboText, comboVoice, setComboYield } from './combo-state.mjs';
 import { loadedModels, stopEngine } from './engine.mjs';
 import { busyWith } from './gpu-queue.mjs';
 import { sampleGpu } from './hardware.mjs';
-import { inUse, lastUseOf } from './idle.mjs';
+import { inUse } from './idle.mjs';
 import { startingTuning } from './loading.mjs';
 import { peerById, peerModels, peerRoute, peersWithVoice } from './peers.mjs';
 import { exclusive, needMiB } from './placement.mjs';
@@ -31,8 +31,10 @@ import { comboName, comboPresets, resolveCombo } from './combo-presets.mjs';
 const STEP = 4096;
 // En dessous, un modèle de texte ne sert plus à grand-chose à un agent.
 const FLOOR_CONTEXT = 16384;
-// Comme un modèle de texte seul (idle.mjs) : 10 minutes sans requête, et les deux s'en vont.
-const IDLE_MINUTES = 10;
+// Un combo reste chargé tant que personne d'autre ne demande la carte : il la cède alors s'il
+// ne sert pas (comboYield). Épinglé (keep), il la garde jusqu'à son arrêt. L'ancien
+// idleMinutes: 0 vaut keep.
+const keepOf = (body) => body?.keep === true || body?.idleMinutes === 0;
 const WAIT_MS = 120_000;
 
 const failure = (status, message, extra = {}) => Object.assign(new Error(message), { status, ...extra });
@@ -45,7 +47,12 @@ function benchTuning(model) {
   return saved?.backend || (model.engine === 'radiance-native' && saved) ? saved : startingTuning(model, getState().hardware);
 }
 // Dans un combo, Radiance natif ne sert qu'une conversation (sharesCard) : il laisse le reste de la carte.
-const comboTuning = (model) => (model.engine === 'radiance-native' ? { ...benchTuning(model), seqs: 1 } : benchTuning(model));
+// Une fiche peut y borner sa place (combo.cardMiB) : le reste de ses experts va en RAM.
+const comboTuning = (model) => {
+  const tuning = benchTuning(model);
+  if (model.engine !== 'radiance-native') return tuning;
+  return { ...tuning, seqs: 1, ...(model.combo ? { cardMiB: model.combo.cardMiB, context: Math.min(tuning.context, model.combo.context) } : {}) };
+};
 
 // Le cache réellement chargé (argument --cache-type-k).
 function loadedKv(id) {
@@ -153,7 +160,7 @@ export function startCombo(ids, options = {}) {
   return starting;
 }
 
-async function run(ids, { minContext = null, idleMinutes = IDLE_MINUTES } = {}) {
+async function run(ids, { minContext = null, keep = false } = {}) {
   const current = comboOf();
   if (current) {
     const same = current.models.length === ids?.length && current.models.every((m) => ids.includes(m.id));
@@ -164,9 +171,8 @@ async function run(ids, { minContext = null, idleMinutes = IDLE_MINUTES } = {}) 
   const plan = await planCombo(ids, { minContext });
   if (!plan.ok) throw failure(409, plan.problem, { plan: publicPlan(plan) });
   const since = Date.now();
-  const idle = Math.max(0, Number(idleMinutes ?? IDLE_MINUTES) || 0);
   update((s) => {
-    s.combo = { status: 'starting', since, readyAt: null, error: null, idleMinutes: idle, budget: plan.budget, models: plan.models.map((m) => ({ ...m })) };
+    s.combo = { status: 'starting', since, readyAt: null, error: null, keep: Boolean(keep), budget: plan.budget, models: plan.models.map((m) => ({ ...m })) };
   });
   const stillOurs = () => {
     if (getState().combo?.since !== since) throw failure(409, 'Combo arrêté pendant son démarrage');
@@ -254,7 +260,7 @@ export function comboReport() {
   return {
     combo: {
       status: combo.status, error: combo.error ?? null, since: combo.since, readyAt: combo.readyAt ?? null,
-      idleMinutes: combo.idleMinutes ?? IDLE_MINUTES, budget: combo.budget,
+      keep: Boolean(combo.keep), budget: combo.budget,
       models: combo.models.map(({ tuning, ...m }) => ({
         ...m,
         loaded: m.kind === 'text' ? getState().engines?.[m.id]?.status ?? 'stopped' : voice.running === m.id ? voice.status : 'stopped',
@@ -290,23 +296,17 @@ export function comboChoices() {
   return { here, machines: [...machines.values()], remote: state.comboRemote ?? [] };
 }
 
-// ── Inactivité ──
-// Les modèles d'un combo ne partent pas chacun de leur côté : le combo entier s'arrête quand
-// aucun des deux n'a servi depuis idleMinutes (0 : jamais).
-export async function comboIdleCheck(now = Date.now()) {
+// Quelqu'un d'autre veut la carte (placement, voix, images, banc) : un combo prêt dont aucun
+// membre ne répond s'arrête et lui laisse la place. Épinglé (keep), il la garde.
+export async function comboYield(what) {
   const combo = getState().combo;
-  if (!combo || combo.status !== 'ready' || !combo.idleMinutes) return false;
-  const voice = voiceActivity();
-  const texts = combo.models.filter((m) => m.kind === 'text').map((m) => m.id);
-  if (texts.some(inUse) || voice.streams > 0 || busyWith()) return false;
-  const last = Math.max(combo.readyAt ?? 0, ...texts.map(lastUseOf), voice.lastUse ?? 0);
-  if (now - last < combo.idleMinutes * 60_000) return false;
-  await stopCombo({ reason: `Combo arrêté et déchargé (${combo.models.map((m) => m.id).join(' + ')}) : ${combo.idleMinutes} minutes sans requête` });
+  if (!combo || combo.status !== 'ready' || combo.keep) return false;
+  const ids = combo.models.filter((m) => m.kind === 'text').map((m) => m.id);
+  if (ids.some(inUse) || voiceActivity().streams > 0) return false;
+  await stopCombo({ reason: `Combo arrêté et déchargé (${combo.models.map((m) => m.name ?? m.id).join(' + ')}) : il ne servait pas, place faite pour ${what.replace(/,$/, '')}` });
   return true;
 }
-export function watchCombo() {
-  setInterval(() => { comboIdleCheck().catch((error) => console.error(`[harn] ${error.message}`)); }, 30_000).unref();
-}
+setComboYield(comboYield);
 
 // Au démarrage de Harn : les moteurs d'avant ne sont plus là, le combo non plus.
 export function resetComboState() {
@@ -351,7 +351,7 @@ async function remote(route, method, pathname, body = null) {
 export async function comboRequest(action, body = {}, { hopped = false } = {}) {
   if (action === 'plan' || action === 'start') {
     const where = whereOf(body?.models, hopped);
-    const options = { minContext: body?.minContext ?? null, idleMinutes: body?.idleMinutes ?? IDLE_MINUTES };
+    const options = { minContext: body?.minContext ?? null, keep: keepOf(body) };
     if (!where.local) return remote(where.route, 'POST', `/combos/${action}`, { ...body, models: where.ids });
     if (action === 'plan') return { plan: publicPlan(await planCombo(where.ids, options)) };
     return startCombo(where.ids, options);
@@ -369,7 +369,7 @@ export async function comboRequest(action, body = {}, { hopped = false } = {}) {
     const found = resolveCombo(body?.name);
     if (!found) throw failure(404, `« ${body?.name} » n’est pas un combo de cette machine`);
     const preset = comboPresets().find((p) => p.id === found.name);
-    await ensureCombo(found.ids, { minContext: preset?.minContext ?? null, idleMinutes: IDLE_MINUTES });
+    await ensureCombo(found.ids, { minContext: preset?.minContext ?? null });
     return { name: found.name, members: found.members.map(({ id, kind }) => ({ id, kind })) };
   }
   // presets : les combos qu'on peut appeler par leur nom ici (combo-presets.mjs).

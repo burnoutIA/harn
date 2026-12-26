@@ -6,7 +6,7 @@ import { engineSheet } from './engines.mjs';
 import { sampleGpu } from './hardware.mjs';
 import { DIRS, PORTS } from './paths.mjs';
 import { assess, OBJECTIVE } from './planner.mjs';
-import { RADIANCE_ASSETS, RADIANCE_IMAGE, engineEnv, installLlama, listDevices } from './runtimes.mjs';
+import { PAITON_ASSETS, PAITON_IMAGES, RADIANCE_ASSETS, RADIANCE_IMAGE, RADIANCE_NEMOCHONK_ASSETS, engineEnv, installLlama, installedSidecar, listDevices, radianceRuntimeId } from './runtimes.mjs';
 import { SANDBOX_INSTALL, sandboxReady, sandboxed } from './sandbox.mjs';
 import { getState, update } from './state.mjs';
 import { HEADROOM_MIN_MIB, headroomMinFor } from './tuner.mjs';
@@ -29,6 +29,9 @@ export const HYPERQWEN_ARMS = {
 };
 // Radiance : un seul réglage, celui du banc sur la R9700 (DFlash2 K7, vision, 128k, cache KV de 6 Gio).
 export const RADIANCE_TUNING = { context: 131072, kvBytes: 6 * 2 ** 30, radianceArm: 'DFlash2 K7 · vision · 128k' };
+// Paiton : les réglages de sortie de l'image (préremplissage rapide, brouillon DFlash, KV fp8), la vision
+// en plus. 262k par requête en 4 bits ; vLLM partage son cache KV (~560k tokens) entre les requêtes.
+export const PAITON_TUNING = { context: 262144, vision: true, paitonArm: '4 bits · DFlash · vision · 262k' };
 // Le moteur sur mesure d'Inkling (ink2) : 131k en KV f16 ; le banc essaie aussi son drafter (spec).
 export const INK2_ARMS = {
   plain: { context: 131072, kv: 'f16', spec: false, ink2Arm: '128k · KV f16 · moteur sur mesure' },
@@ -57,13 +60,27 @@ export const RADIANCE_QWEN4_ARMS = {
   copies: { context: 200000, drafting: 'dflash2-copies', radianceNativeArm: '200k · DFlash2 + copies · Radiance' },
   dflash2: { context: 200000, drafting: 'dflash2', radianceNativeArm: '200k · DFlash2 adaptatif · Radiance' },
 };
+// NemoChonk (experts partagés avec la RAM) : le seul réglage gardé des essais du 2026-12-18. MTP 3, le cache
+// KV int8 et les experts fixés d'office (expert-pin-top) allaient moins vite. Une conversation à la fois :
+// la place va aux experts.
+export const RADIANCE_NEMOCHONK_ARMS = {
+  mtp: { context: 131072, drafting: 'mtp2', seqs: 1, radianceNativeArm: '128k · MTP 2 · tronc 8 bits · Radiance' },
+};
+// Muse Glimmer 1.5 (dense, 30B) : 200k, quatre conversations, 15 tokens de brouillon DFlash2 vérifiés en bloc
+// (mêmes probabilités, plus de tokens gardés). Sept tokens, une fenêtre adaptative ou la recherche de copies
+// allaient moins vite chez Spizzerp ; sans brouillon, 35 tok/s.
+export const RADIANCE_GLIMMER_ARMS = {
+  dflash2: { context: 200000, drafting: 'dflash2-block', radianceNativeArm: '200k · DFlash2 15 · Radiance' },
+};
 // Les réglages d'une fiche Radiance : ceux d'Inkling par défaut.
-export const radianceArmsOf = (model) => (model.radianceArms === 'qwen4' ? RADIANCE_QWEN4_ARMS : RADIANCE_NATIVE_ARMS);
+export const radianceArmsOf = (model) => ({ qwen4: RADIANCE_QWEN4_ARMS, nemochonk: RADIANCE_NEMOCHONK_ARMS, glimmer: RADIANCE_GLIMMER_ARMS }[model.radianceArms] ?? RADIANCE_NATIVE_ARMS);
 // Les lignes YAML de chaque façon de brouillonner.
 const RADIANCE_DRAFTING = {
   off: ['    num-speculative-tokens: 0'],
+  mtp2: ['    num-speculative-tokens: 2'],
   dspark: ['    num-speculative-tokens: 7', '    draft-window: adaptive'],
   dflash2: ['    draft-window: adaptive'],
+  'dflash2-block': ['    num-speculative-tokens: 15', '    draft-verify: block'],
   'dflash2-copies': ['    num-speculative-tokens: 15', '    draft-window: adaptive', '    draft-short-from: 1', '    draft-hybrid: on', '    draft-hybrid-agree: 1', '    checkpoint-draft-window: true'],
 };
 // Le moteur sur mesure de LFM3 : un seul réglage, 131k en KV f16 (5,8 Gio sur la carte).
@@ -84,35 +101,59 @@ const withArgs = (extra) => `import os, serve; _exec = os.execvpe; os.execvpe = 
 // ce réglage. Sa clé : RADIANCE_API_KEY, que la configuration nomme (api-key-env) sans la contenir.
 // L'échantillonnage de la fiche devient le défaut des requêtes qui n'en donnent pas.
 function radianceNativeRecipe(model, tuning, state) {
-  const runtime = state.runtimes['radiance-native'];
+  const runtime = state.runtimes[radianceRuntimeId(model)];
   if (!runtime) throw new Error('Radiance n’est pas installé');
+  // Une version à part (radianceBuild) tourne dans la bulle ; NemoChonk partage en plus ses experts avec la RAM.
+  const isolated = Boolean(model.radianceBuild);
+  const tiered = model.radianceBuild === 'nemochonk';
   const endpoint = `http://127.0.0.1:${PORTS.radianceNative}`;
   const arm = { ...Object.values(radianceArmsOf(model))[0], ...tuning };
   const file = state.models[model.id]?.paths?.[model.files[0].name] ?? path.join(DIRS.models, model.id, model.files[0].name);
   const s = model.sampling;
+  // Place bornée (combo) : ce que la carte a de libre au lancement, moins la part du modèle, reste libre.
+  const capped = Boolean(arm.cardMiB && arm.freeMiB);
   const yaml = [
     `# Écrit par Harn pour ${model.id} (${arm.radianceNativeArm}).`,
-    'server:', '  host: "127.0.0.1"', `  port: ${PORTS.radianceNative}`, '  api-key-env: RADIANCE_API_KEY', '  kernels: libr4d',
-    'memory:', `  gpu-headroom-mib: ${HEADROOM_MIN_MIB}`,
-    'models:', `  ${model.id}:`, `    model: ${JSON.stringify(file)}`, '    tp: 1', '    kv-cache-dtype: i8', `    max-model-len: ${arm.context}`, `    max-num-seqs: ${arm.seqs ?? 4}`,
+    'server:', '  host: "127.0.0.1"', `  port: ${PORTS.radianceNative}`, '  api-key-env: RADIANCE_API_KEY',
+    // Muse Glimmer : toutes les bibliothèques compilées (le tirage de son brouillon est dans spechub), comme aux mesures.
+    ...(model.radianceBuild === 'glimmer' ? [] : ['  kernels: libr4d']),
+    'memory:', `  gpu-headroom-mib: ${tiered ? 768 : capped ? Math.max(HEADROOM_MIN_MIB, Math.floor(arm.freeMiB - arm.cardMiB)) : HEADROOM_MIN_MIB}`,
+    'models:', `  ${model.id}:`, `    model: ${JSON.stringify(file)}`, '    tp: 1', `    kv-cache-dtype: ${tiered ? 'bf16' : 'i8'}`, `    max-model-len: ${arm.context}`, `    max-num-seqs: ${arm.seqs ?? 4}`,
     ...(RADIANCE_DRAFTING[arm.drafting] ?? RADIANCE_DRAFTING.off),
+    ...(capped ? ['    placement: expert_tiered', '    host-pool-mib: 14000'] : []),
+    // Les experts les plus sollicités en code commencent sur la carte (experts-code.json, mesuré sur
+    // 8 574 tokens), les autres en RAM épinglée ; le moteur les échange ensuite selon l'usage.
+    ...(tiered ? [`    weight-sidecar: ${JSON.stringify(installedSidecar(runtime, file))}`, '    placement: expert_tiered', '    host-pool-mib: 43000',
+      `    expert-profile: ${JSON.stringify(path.join(RADIANCE_NEMOCHONK_ASSETS, 'experts-code.json'))}`, '    vision-tower-placement: ram',
+      '    max-num-batched-tokens: 4096', '    checkpoint-interval: 4096', '    prefix-cache-mib: 1024'] : []),
     `    temp: ${s.temperature}`, `    top-p: ${s.top_p}`, `    top-k: ${s.top_k}`, `    min-p: ${s.min_p}`, '',
   ].join('\n');
   const configFile = path.join(runtime.dir, 'configs', `${model.id}-${arm.drafting}.yaml`);
   mkdirSync(path.dirname(configFile), { recursive: true });
   writeFileSync(configFile, yaml);
-  return {
+  const recipe = {
     modelId: model.id,
     label: displayName(model),
     command: runtime.exe,
     args: ['--config', configFile],
     cwd: runtime.dir,
-    env: { RADIANCE_HOME: runtime.home, RADIANCE_API_KEY: engineKey() },
+    // Les lancements enchaînés (PR #1500) coûtent 2 % sur une seule carte.
+    env: { RADIANCE_HOME: runtime.home, RADIANCE_API_KEY: engineKey(), ...(model.radianceBuild === 'glimmer' ? { RADIANCE_AQL_CHAIN: '0' } : {}) },
     endpoint,
     health: `${endpoint}/health`,
     context: arm.context,
     seqs: arm.seqs ?? 4,
   };
+  if (!isolated) return recipe;
+  // Code de PR et de correctifs que personne n'a relus : dans la bulle, sans réseau. Il ne voit que son moteur,
+  // ROCm et ses poids. cwd : le dossier du modèle, pour que l'absence de son disque soit dite (startEngine).
+  if (!sandboxReady()) throw new Error(`${displayName(model)} doit tourner isolé, et bubblewrap ne répond plus : ${SANDBOX_INSTALL}`);
+  const socketDir = path.join(runtime.dir, 'run');
+  mkdirSync(socketDir, { recursive: true });
+  const socket = path.join(socketDir, 'engine.sock');
+  const box = sandboxed('/bin/bash', [path.join(RADIANCE_NEMOCHONK_ASSETS, 'serve.sh'), socket, String(PORTS.radianceNative), recipe.command, ...recipe.args],
+    { readable: [runtime.dir, runtime.rocm, RADIANCE_NEMOCHONK_ASSETS, file, ...(tiered ? [installedSidecar(runtime, file)] : []), configFile], writable: [socketDir], gpu: true, cwd: socketDir });
+  return { ...recipe, ...box, cwd: path.dirname(file), socket, env: { ...recipe.env, LD_LIBRARY_PATH: path.join(runtime.rocm, 'lib') } };
 }
 function challengeRecipe(model, runtime) {
   const stack = model.challengeStack === 'qat' ? runtime?.qat : (runtime?.submissionStack ?? (runtime?.model && { model: runtime.model, drafter: runtime.drafter }));
@@ -180,6 +221,7 @@ export function selfArmTuning(model, arm, context) {
 export function startingTuning(model, hardware) {
   if (model.engine === 'hyperqwen') return HYPERQWEN_ARMS.mtp;
   if (model.engine === 'radiance') return RADIANCE_TUNING;
+  if (model.engine === 'paiton') return PAITON_TUNING;
   if (model.engine === 'ink2') return INK2_ARMS.plain;
   if (model.engine === 'lfm3') return LFM3_TUNING;
   if (model.engine === 'strata-inkling') return STRATA_INKLING_ARMS.plain;
@@ -272,6 +314,36 @@ export function recipeFor(model, tuning, { port = PORTS.engine } = {}) {
       },
       endpoint,
       health: `${endpoint}/health`,
+    };
+  }
+  if (model.engine === 'paiton') {
+    const runtime = state.runtimes.paiton;
+    if (!runtime) throw new Error('Paiton n’est pas installé');
+    const endpoint = `http://127.0.0.1:${PORTS.paiton}`;
+    const arm = { ...PAITON_TUNING, ...tuning };
+    return {
+      modelId: model.id,
+      label: displayName(model),
+      command: 'bash',
+      args: [path.join(PAITON_ASSETS, 'serve.sh')],
+      cwd: path.join(DIRS.models, model.id),
+      // Le port n'est publié que sur 127.0.0.1 ; la clé reste exigée comme pour les autres moteurs.
+      env: {
+        IMAGE: runtime.image ?? PAITON_IMAGES[model.paitonImage].image,
+        PORT: String(PORTS.paiton),
+        SERVED: model.id,
+        CACHE_DIR: path.join(DIRS.models, model.id),
+        WEIGHTS: model.paitonWeights,
+        CTX: String(arm.context),
+        VISION: arm.vision ? '1' : '0',
+        VLLM_API_KEY: engineKey(),
+      },
+      endpoint,
+      // /health répond dès que vLLM écoute, avant la mise en route de l'image (1 à 8 requêtes à la
+      // fois) : prêt seulement une fois sa ligne écrite.
+      health: `${endpoint}/health`,
+      readyLine: /Paiton [^\n]*: ready on port/,
+      context: arm.context,
     };
   }
   if (model.engine === 'ink2') {
@@ -465,7 +537,9 @@ export async function loadWithHeadroom(model, tuning, { alone = true, freeMore =
     if (ticket !== current_()) throw superseded();
     let active;
     try {
-      active = await startEngine(recipeFor(model, current, { port: alone ? PORTS.engine : await portFor(model.id) }), { alone });
+      // Une place bornée se prend sur ce qui est libre maintenant (la voix du combo est déjà là).
+      const placed = current.cardMiB ? { ...current, freeMiB: await freeVram() } : current;
+      active = await startEngine(recipeFor(model, placed, { port: alone ? PORTS.engine : await portFor(model.id) }), { alone });
     } catch (error) {
       if (ticket !== current_()) throw superseded();
       // Un fichier qui annonce une couche MTP qu'il ne contient pas (convertisseur d'une autre

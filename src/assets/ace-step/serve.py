@@ -46,9 +46,11 @@ def pick_device():
     os.execve(sys.executable, [sys.executable, *sys.argv], env)
 
 
-def download(components):
+def download(components, sources):
     """Les poids : le dépôt principal (VAE, encodeur de texte, turbo 2B, LM 1.7B), toujours exigé
-    par ACE-Step, puis les sous-modèles demandés."""
+    par ACE-Step, puis les sous-modèles demandés. sources : les composants venus d'un dépôt Hugging
+    Face ajouté ({nom: {repo, revision, module}}), téléchargés à leur révision ; leur code
+    (module) recopié depuis acestep/models/ quand le dépôt n'a que des poids."""
     from acestep.model_downloader import (MAIN_MODEL_COMPONENTS, check_main_model_exists, check_model_exists,
                                           download_main_model, download_submodel, get_checkpoints_dir)
     root = get_checkpoints_dir()
@@ -58,8 +60,27 @@ def download(components):
         ok, msg = download_main_model(root)
         if not ok:
             raise SystemExit(msg)
+    for name, source in sources.items():
+        if check_model_exists(name, root):
+            continue
+        from huggingface_hub import snapshot_download
+        print(f"Dépôt {source['repo']}", flush=True)
+        snapshot_download(repo_id=source["repo"], revision=source.get("revision"), local_dir=str(root / name))
+        module = source.get("module")
+        if module and not (root / name / f"{module}.py").exists():
+            import glob
+            import shutil
+            here = os.path.dirname(os.path.abspath(__import__("acestep").__file__))
+            found = sorted(glob.glob(os.path.join(here, "models", "*", f"{module}.py")))
+            if not found:
+                raise SystemExit(f"Code {module} introuvable dans ACE-Step : ce dépôt vise une autre version")
+            for py in glob.glob(os.path.join(os.path.dirname(found[0]), "*.py")):
+                if not py.endswith("__init__.py"):
+                    shutil.copy(py, root / name / os.path.basename(py))
+        if not check_model_exists(name, root):
+            raise SystemExit(f"{source['repo']} : pas de poids reconnus après téléchargement")
     for name in components:
-        if name in MAIN_MODEL_COMPONENTS or check_model_exists(name, root):
+        if name in sources or name in MAIN_MODEL_COMPONENTS or check_model_exists(name, root):
             continue
         print(f"Sous-modèle {name}", flush=True)
         ok, msg = download_submodel(name, root)
@@ -143,10 +164,12 @@ class Engine:
             if task == "complete":
                 tracks = [t.upper() for t in req.get("tracks") or []]
                 fields["instruction"] = TASK_INSTRUCTIONS["complete"].format(TRACK_CLASSES=" | ".join(tracks)) if tracks else TASK_INSTRUCTIONS["complete_default"]
-            if base:
-                fields.update(inference_steps=int(req.get("steps") or 50), guidance_scale=7.0, shift=1.0)
-            else:
+            # Les étapes selon le modèle chargé : 8 pour un turbo (guidage intégré), 50 sinon (base,
+            # SFT ou réglage fin non distillé), avec guidage.
+            if self.dit.is_turbo_model():
                 fields.update(inference_steps=int(req.get("steps") or 8), shift=3.0)
+            else:
+                fields.update(inference_steps=int(req.get("steps") or 50), guidance_scale=7.0, shift=1.0)
             params = GenerationParams(**fields)
             fmt = req.get("format") or "flac"
             config = GenerationConfig(batch_size=1, audio_format=fmt, use_random_seed=fields["seed"] < 0,
@@ -227,11 +250,12 @@ def main():
     s.add_argument("--lm", required=True)
     d = sub.add_parser("download")
     d.add_argument("--components", required=True)
+    d.add_argument("--sources", default="{}")
     args = parser.parse_args()
     os.environ.setdefault("ACESTEP_LM_BACKEND", "pt")
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     if args.cmd == "download":
-        return download([c for c in args.components.split(",") if c])
+        return download([c for c in args.components.split(",") if c], json.loads(args.sources))
     os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
     # bf16 : en float32 (le défaut d'ACE-Step sous ROCm) le modèle XL et le LM 4B ne tiennent pas
     # dans 32 Go. Validé sur une R9700 (gfx1201) le 2026-12-13.

@@ -1,0 +1,158 @@
+From 74284c1da0a6079aaab2f6c2dfda9e2b9b459ebf Mon Sep 17 00:00:00 2001
+From: Spizzerp <spizzerp@noreply.codeberg.org>
+Date: Mon, 21 Dec 2026 09:19:40 +0100
+Subject: [PATCH 6/6] museglimmer: a repeated or bare '<|message|>' after a
+ header with no recipient
+
+The same fine-tune (OBLITERATUS's Muse-Glimmer-1.5-30B-OBLITERATED) repeats the
+marker before a call ('<|start|>assistant<|message|><|message|><|message|>
+<atem:function_calls>') and, once it has written a header with no recipient,
+breaks messages with '<|message|>' alone. Both left the call unread: a coding
+agent saw plain text and stopped. Repeats are one break, and after the first
+bare header in a reply a lone '<|message|>' is a header too. A reply that never
+writes a bare header reads as before.
+---
+ core/text/chatparse.cpp  | 43 +++++++++++++++++++++++++++++++---------
+ tests/chatparse_test.cpp | 19 ++++++++++++++++++
+ 2 files changed, 53 insertions(+), 9 deletions(-)
+
+diff --git a/core/text/chatparse.cpp b/core/text/chatparse.cpp
+index 3b925319..75619d55 100644
+--- a/core/text/chatparse.cpp
++++ b/core/text/chatparse.cpp
+@@ -4478,6 +4478,7 @@ struct ReplyStream::Impl {
+     enum class MCh : uint8_t { Self, Content, Tool, Plain };
+     bool        muse_on = false;
+     bool        muse_sec_ws = false;
++    bool        muse_bare = false;   /* the reply wrote a header with no recipient: read `<|message|>` alone as one */
+     MSt         mst = MSt::Start;
+     MCh         mch = MCh::Plain;
+     size_t      muse_pos = 0;
+@@ -4491,6 +4492,7 @@ struct ReplyStream::Impl {
+         think_hold_on = false;
+         st = P.opt.response_format ? after_think() : St::Text;
+         muse_sec_ws = false;
++        muse_bare = false;
+         mst = MSt::Start;
+         mch = MCh::Plain;
+         muse_pos = 0;
+@@ -4522,7 +4524,8 @@ struct ReplyStream::Impl {
+      * Returns 1 on complete match (`*end` past `<|message|>`, `*recip` = `<NAME>`),
+      * 0 on a valid partial prefix reaching `s.size()`, -1 on mismatch. */
+     static int match_muse_header(std::string_view s, size_t pos, bool with_prefix, bool allow_any,
+-                                 size_t* end, std::string_view* recip, bool final_feed = false) {
++                                 size_t* end, std::string_view* recip, bool final_feed = false,
++                                 bool lenient = false, bool* bare = nullptr) {
+         static constexpr std::string_view kEom   = "<|eom|>";
+         static constexpr std::string_view kStart = "<|start|>assistant";
+         static constexpr std::string_view kTo    = "to=";
+@@ -4548,8 +4551,11 @@ struct ReplyStream::Impl {
+             const bool had_eom = (e == 1);
+             const int st_r = lit(k, kStart);
+             if (st_r == 0) return 0;
+-            if (!had_eom && st_r < 0) return -1;
+-            had_start = (st_r == 1);
++            /* Once the reply has written a header with no recipient (`lenient`), a `<|message|>`
++             * on its own is that fine-tune's message break too: it drops `<|eom|><|start|>assistant`
++             * as well. */
++            if (!had_eom && st_r < 0 && !lenient) return -1;
++            had_start = (st_r == 1) || (lenient && !had_eom);
+             size_t ws_n = 0;
+             while (k < s.size() && is_ws((unsigned char)s[k])) {
+                 if (++ws_n > kMaxHeaderWs) return -1;
+@@ -4575,6 +4581,17 @@ struct ReplyStream::Impl {
+             size_t b = k;
+             const int m0 = lit(b, kMsg);
+             if (m0 <= 0) return m0;
++            /* The same fine-tune repeats the marker (`<|message|><|message|><|message|>`): one break. */
++            auto skip_repeats = [&](size_t& at) -> bool {
++                for (;;) {
++                    size_t n2 = at;
++                    const int r2 = lit(n2, kMsg);
++                    if (r2 == 1) { at = n2; continue; }
++                    return !(r2 == 0 && at < s.size() && !final_feed);   /* false: a partial marker, wait */
++                }
++            };
++            if (!skip_repeats(b)) return 0;
++            if (bare) *bare = true;
+             if (allow_any) {
+                 if (b == s.size()) {
+                     if (!final_feed) return 0;
+@@ -4588,9 +4605,17 @@ struct ReplyStream::Impl {
+                         const int m1 = lit(a, kMsg);
+                         if (m1 == 0 && !final_feed) return 0;
+                         if (m1 == 1) {
+-                            if (end) *end = a;
+-                            if (recip) *recip = s.substr(b, n - b);
+-                            return 1;
++                            /* A name only where the call's section follows: `Done.<|message|>...`
++                             * is an answer, not a tool called `Done.`. */
++                            if (!skip_repeats(a)) return 0;
++                            size_t sec = a;
++                            const int c = lit(sec, kSection);
++                            if (c == 0 && !final_feed) return 0;
++                            if (c == 1) {
++                                if (end) *end = a;
++                                if (recip) *recip = s.substr(b, n - b);
++                                return 1;
++                            }
+                         }
+                     }
+                 } else if (s[b] == '<') {
+@@ -4725,7 +4750,7 @@ struct ReplyStream::Impl {
+                 size_t end = 0;
+                 std::string_view recip;
+                 const int r = match_muse_header(sv, 0, /*with_prefix=*/false, P.calls,
+-                                                &end, &recip, final_feed);
++                                                &end, &recip, final_feed, muse_bare, &muse_bare);
+                 if (r == 1) {
+                     muse_set_channel(recip);
+                     muse_pos += end;
+@@ -4758,7 +4783,7 @@ struct ReplyStream::Impl {
+                     size_t end = 0;
+                     std::string_view recip;
+                     const int r = match_muse_header(sv, q, /*with_prefix=*/true, P.calls,
+-                                                    &end, &recip, final_feed);
++                                                    &end, &recip, final_feed, muse_bare, &muse_bare);
+                     if (r == 1) {
+                         emit(sv.data(), q);
+                         muse_set_channel(recip);
+@@ -4818,7 +4843,7 @@ struct ReplyStream::Impl {
+                 size_t end = 0;
+                 std::string_view recip;
+                 const int r = match_muse_header(sv, q, /*with_prefix=*/true, P.calls,
+-                                                &end, &recip, final_feed);
++                                                &end, &recip, final_feed, muse_bare, &muse_bare);
+                 if (r == 1) { ch = q; ch_end = end; ch_recip = recip; break; }
+                 if (r == 0 && partial_ch == sv.size()) partial_ch = q;
+             }
+diff --git a/tests/chatparse_test.cpp b/tests/chatparse_test.cpp
+index f83feb96..8f988781 100644
+--- a/tests/chatparse_test.cpp
++++ b/tests/chatparse_test.cpp
+@@ -3521,6 +3521,25 @@ TEST(a_muse_call_under_a_header_that_names_no_recipient_is_a_call) {
+           "<|eom|><|start|>assistant<|message|>read<|message|>" + call + "<|eot|>",
+           "", "Both.", 2 },
+     };
++    /* The marker repeated, and the marker alone as the break between messages once a bare header was seen. */
++    const Case more[] = {
++        { " to=self<|message|>Need read.<|eom|><|start|>assistant<|message|><|message|><|message|>" + call,
++          "", "Need read.", 1 },
++        { " to=self<|message|>Need read.<|eom|><|start|>assistant<|message|>I'll read the file."
++          "<|message|>read<|message|><|message|>" + call,
++          "I'll read the file.", "Need read.", 1 },
++        { " to=self<|message|>Need read.<|eom|><|start|>assistant<|message|><|message|>One.<|message|>Two.",
++          "One.Two.", "Need read.", 0 },
++    };
++    for (const Case& c : more) {
++        const ReplyMessage m = reply_parse(*rp, c.reply);
++        CHECK_EQ(m.content, c.content);
++        CHECK_EQ(m.reasoning, c.reasoning);
++        CHECK_EQ(m.calls.size(), c.calls);
++        const std::string e = stream_all(*rp, c.reply);
++        CHECK(e.empty());
++        if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
++    }
+     for (const Case& c : cases) {
+         const ReplyMessage m = reply_parse(*rp, c.reply);
+         CHECK_EQ(m.content, c.content);

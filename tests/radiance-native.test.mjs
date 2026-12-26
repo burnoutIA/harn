@@ -71,7 +71,7 @@ test('lancement : le serveur de Radiance avec une configuration écrite pour ce 
 });
 
 test('passerelle : le niveau de réflexion passe par chat_template_kwargs, que Radiance donne au gabarit d’Inkling', () => {
-  assert.equal(shapeRequest({ messages: [], reasoning_effort: 'none' }, inkling).chat_template_kwargs.reasoning_effort, 'none');
+  assert.equal(shapeRequest({ messages: [] }, inkling, 'off').chat_template_kwargs.reasoning_effort, 'none');
   assert.equal(shapeRequest({ messages: [] }, inkling).chat_template_kwargs.reasoning_effort, 'medium');
 });
 
@@ -92,6 +92,11 @@ test('Qwen4 sous Radiance : 200k, DFlash2 avec les copies (correctifs de Spizzer
   const plain = readFileSync(recipeFor(qwen4, RADIANCE_QWEN4_ARMS.dflash2).args[1], 'utf8');
   assert.match(plain, /    draft-window: adaptive\n/);
   assert.ok(!plain.includes('draft-hybrid') && !plain.includes('num-speculative-tokens'));
+  // Réflexion coupée par les options du gabarit (Gerty) : aucun effort ajouté, le gabarit refuserait.
+  for (const extra of [{}, { reasoning_effort: 'high' }]) {
+    assert.deepEqual(shapeRequest({ messages: [], chat_template_kwargs: { enable_thinking: false }, ...extra }, qwen4).chat_template_kwargs, { enable_thinking: false });
+  }
+  assert.equal(shapeRequest({ messages: [], chat_template_kwargs: { enable_thinking: false } }, modelById('inkling-2-mini-radiance')).chat_template_kwargs.reasoning_effort, 'none');
   // Le gabarit de Qwen4 n'a pas medium : la passerelle demande high.
   assert.equal(shapeRequest({ messages: [] }, qwen4).chat_template_kwargs.reasoning_effort, 'high');
 });

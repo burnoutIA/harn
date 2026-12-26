@@ -2,7 +2,7 @@ import './helpers/home.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { holdGpu, releaseGpu } from '../src/gpu-queue.mjs';
-import { componentsOf, MAIN_COMPONENTS, musicModelById, musicRequest } from '../src/music-models.mjs';
+import { componentsOf, inspectMusicRepo, MAIN_COMPONENTS, musicModelById, musicRequest } from '../src/music-models.mjs';
 
 // La musique (ACE-Step 1.5) : ce qu'une demande dit, ce qu'un modèle demande sur le disque, et la
 // carte rendue par le serveur de musique quand un autre la veut.
@@ -53,4 +53,54 @@ test('le serveur de musique rend la carte à qui la demande, pas à lui-même', 
   holdGpu('music', null);
   await releaseGpu();
   assert.deepEqual(released, ['music']);
+});
+
+// Un faux Hugging Face : l'API du dépôt, puis son config.json.
+function fakeHub(info, config) {
+  return async (url) => ({
+    ok: true, status: 200,
+    json: async () => (url.includes('/api/models/') ? { sha: 'abc123', ...info } : config),
+  });
+}
+const weights = (gb) => [{ rfilename: 'config.json', size: 1000 }, { rfilename: 'model.safetensors', size: gb * 1e9 }];
+
+test('dépôt ajouté : un SFT XL prend la place du modèle des chansons', async () => {
+  const { model, problem } = await inspectMusicRepo('ACE-Step/acestep-v15-xl-sft', fakeHub({ siblings: weights(20) },
+    { architectures: ['AceStepConditionGenerationModel'], hidden_size: 2560, is_turbo: false, auto_map: { AutoModel: 'modeling_acestep_v15_xl_base.AceStepConditionGenerationModel' } }));
+  assert.equal(problem, null);
+  assert.equal(model.size, 'xl');
+  assert.equal(model.role, 'turbo');
+  assert.equal(model.turboComponent, 'hf--ACE-Step--acestep-v15-xl-sft');
+  assert.equal(model.base, 'acestep-v15-xl-base');
+  assert.equal(model.lm, 'acestep-5Hz-lm-4B');
+  assert.deepEqual(model.sources[model.turboComponent], { repo: 'ACE-Step/acestep-v15-xl-sft', revision: 'abc123', module: 'modeling_acestep_v15_xl_base' });
+});
+
+test('dépôt ajouté : un modèle de base 2B prend la place du modèle des pistes', async () => {
+  const { model } = await inspectMusicRepo('quelqu1/acestep-v15-base-electro', fakeHub({ siblings: weights(4.5) },
+    { architectures: ['AceStepConditionGenerationModel'], hidden_size: 2048, is_turbo: false }));
+  assert.equal(model.size, '2b');
+  assert.equal(model.role, 'base');
+  assert.equal(model.base, 'hf--quelqu1--acestep-v15-base-electro');
+  assert.equal(model.turboComponent, 'acestep-v15-turbo');
+});
+
+test('dépôt ajouté : un LM 5Hz garde les modèles XL sur une grande carte, 2B sur une petite', async () => {
+  const hub = fakeHub({ siblings: weights(8) }, { architectures: ['Qwen3ForCausalLM'] });
+  const big = await inspectMusicRepo('quelqu1/acestep-5Hz-lm-4B-ft', hub, { vramMiB: 32 * 1024 });
+  assert.equal(big.model.kind, 'lm');
+  assert.equal(big.model.lm, 'hf--quelqu1--acestep-5Hz-lm-4B-ft');
+  assert.equal(big.model.turboComponent, 'acestep-v15-xl-turbo');
+  const small = await inspectMusicRepo('quelqu1/acestep-5Hz-lm-4B-ft', hub, { vramMiB: 12 * 1024 });
+  assert.equal(small.model.turboComponent, 'acestep-v15-turbo');
+});
+
+test('dépôt ajouté : refusé s’il n’est pas ACE-Step, restreint ou sans safetensors', async () => {
+  const other = await inspectMusicRepo('quelqu1/llama', fakeHub({ siblings: weights(8) }, { architectures: ['LlamaForCausalLM'] }));
+  assert.equal(other.model, null);
+  assert.match(other.problem, /ACE-Step/);
+  const gated = await inspectMusicRepo('quelqu1/acestep-x', fakeHub({ gated: 'auto', siblings: weights(8) }, { architectures: ['AceStepConditionGenerationModel'] }));
+  assert.match(gated.problem, /restreint/);
+  const lora = await inspectMusicRepo('quelqu1/acestep-lora', fakeHub({ siblings: [{ rfilename: 'adapter.bin', size: 1e8 }] }, {}));
+  assert.match(lora.problem, /safetensors/);
 });

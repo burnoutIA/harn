@@ -8,12 +8,12 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { activate } from '../src/activation.mjs';
 import { MODELS, modelById } from '../src/catalog.mjs';
-import { comboIdleCheck, comboRequest, planCombo, startCombo, stopCombo } from '../src/combo.mjs';
+import { comboRequest, planCombo, startCombo, stopCombo } from '../src/combo.mjs';
 import { comboPresets, resolveCombo } from '../src/combo-presets.mjs';
 import { handleV1, modelsList, setCombos, setVoice } from '../src/gateway.mjs';
 import { defaultTuning, stopEngine } from '../src/engine.mjs';
 import { setGpuSampler } from '../src/hardware.mjs';
-import { unloadIfIdle } from '../src/idle.mjs';
+import { engineInUse, unloadIfIdle } from '../src/idle.mjs';
 import { DIRS } from '../src/paths.mjs';
 import { _setPeers } from '../src/peers.mjs';
 import { makePlan } from '../src/planner.mjs';
@@ -146,7 +146,7 @@ test('plan : un cache f16 qu’il faudrait raccourcir passe en q8_0 s’il laiss
   assert.equal(roomy.models.find((m) => m.kind === 'text').kv, 'q8_0');
 });
 
-test('combo : voix en fp8 puis texte au contexte du plan ; ce qui les déchargerait est refusé', LIMIT, async () => {
+test('combo : voix en fp8 puis texte au contexte du plan ; ce qui les déchargerait pendant qu’il répond est refusé', LIMIT, async () => {
   const report = await startCombo(['c-27b', 'qwen3-tts-1.7b-base']);
   assert.equal(report.combo.status, 'ready');
   assert.equal(voiceActivity().running, 'qwen3-tts-1.7b-base');
@@ -156,7 +156,8 @@ test('combo : voix en fp8 puis texte au contexte du plan ; ce qui les décharger
   assert.equal(contextOf('c-27b'), 28672);
   assert.equal(getState().engines['c-27b'].slots ?? 1, 1);
 
-  // Un autre modèle qui ne tient pas à côté : refusé, le combo reste entier.
+  // Pendant qu'il répond, un autre modèle qui ne tient pas à côté : refusé, le combo reste entier.
+  const release = engineInUse('c-27b');
   await assert.rejects(activate('c-gros'), (error) => error.status === 409 && /combo/.test(error.message));
   assert.equal(getState().engines['c-27b']?.status, 'ready');
   // Une autre voix : refusée aussi.
@@ -168,23 +169,23 @@ test('combo : voix en fp8 puis texte au contexte du plan ; ce qui les décharger
   // Le même combo redemandé : rien ne bouge. Un autre : refusé.
   assert.equal((await startCombo(['qwen3-tts-1.7b-base', 'c-27b'])).combo.status, 'ready');
   await assert.rejects(startCombo(['c-8b', 'qwen3-tts-1.7b-base']), /tient déjà la carte/);
+  release();
 
-  // L'inactivité de chaque modèle ne les sépare pas ; celle du combo entier l'arrête.
+  // Personne ne réclame la carte : il reste, même des heures sans requête.
   await unloadIfIdle(Date.now() + 60 * 60_000);
   assert.equal(getState().engines['c-27b']?.status, 'ready');
-  assert.equal(await comboIdleCheck(Date.now() + 5 * 60_000), false);
-  assert.equal(await comboIdleCheck(Date.now() + 16 * 60_000), true);
-  assert.equal(getState().combo, null);
+  assert.equal(getState().combo.status, 'ready');
+  await stopCombo();
   assert.equal(getState().engines['c-27b'], undefined);
   assert.equal(voiceActivity().running, null);
 });
 
 test('combo de deux modèles de texte, puis arrêt : les autres modèles reprennent leurs droits', LIMIT, async () => {
-  await startCombo(['c-27b', 'c-8b'], { idleMinutes: 0 });
+  // Épinglé : il refuse la carte même sans servir.
+  await startCombo(['c-27b', 'c-8b'], { keep: true });
   assert.equal(getState().engines['c-27b']?.status, 'ready');
   assert.equal(getState().engines['c-8b']?.status, 'ready');
   await assert.rejects(activate('c-gros'), (error) => error.status === 409);
-  assert.equal(await comboIdleCheck(Date.now() + 10 * 60 * 60_000), false);
   await comboRequest('stop', { unload: false });
   // Sans réserve : le gros modèle fait de la place comme d'habitude.
   await activate('c-gros');
@@ -251,6 +252,16 @@ test('combo appelé par son nom : listé, lancé à la première requête, servi
   const other = await post('/v1/chat/completions', { model: 'c-8b+qwen3-tts-1.7b-base', messages: [{ role: 'user', content: 'x' }] });
   assert.equal(other.status, 409);
   assert.equal(getState().combo.status, 'ready');
+});
+
+test('combo inactif : il cède la carte au modèle qui la demande, sans attendre ses dix minutes', LIMIT, async () => {
+  await startCombo(['c-27b', 'qwen3-tts-1.7b-base']);
+  await activate('c-gros');
+  assert.equal(getState().combo, null);
+  assert.equal(getState().engines['c-27b'], undefined);
+  assert.equal(voiceActivity().running, null);
+  assert.equal(getState().engines['c-gros']?.status, 'ready');
+  await stopEngine();
 });
 
 test('voix compacte : seulement pour le 1.7B de Qwen3-TTS, profil d’origine sinon', () => {

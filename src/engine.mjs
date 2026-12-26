@@ -1,8 +1,9 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { createWriteStream } from 'node:fs';
+import { createWriteStream, existsSync, lstatSync, readlinkSync } from 'node:fs';
 import net from 'node:net';
 import { mkdir, readFile, readdir, readlink, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { modelById } from './catalog.mjs';
@@ -10,7 +11,7 @@ import { engineSheet } from './engines.mjs';
 import { busyWith, isImageJob } from './gpu-queue.mjs';
 import { backendCandidates, gpuProfile, mtpPlan } from './levers.mjs';
 import { sampleGpu } from './hardware.mjs';
-import { DIRS, PORTS } from './paths.mjs';
+import { DIRS, HOME, PORTS } from './paths.mjs';
 import { getState, update } from './state.mjs';
 
 const run = promisify(execFile);
@@ -67,6 +68,7 @@ export function describe(tuning) {
   if (tuning.lfm3Arm) return tuning.lfm3Arm;
   if (tuning.strataInklingArm) return tuning.strataInklingArm;
   if (tuning.radianceNativeArm) return tuning.radianceNativeArm;
+  if (tuning.paitonArm) return tuning.paitonArm;
   if (tuning.selfArm) return `${Math.round(tuning.context / 1024)}k · ${tuning.selfArmLabel ?? tuning.selfArm} · ${engineSheet(tuning.fork)?.label ?? tuning.fork}`;
   const parts = [`${Math.round(tuning.context / 1024)}k`, `KV ${tuning.kv}${tuning.kvV ? `/${tuning.kvV}` : ''}`];
   if (tuning.spec?.type === 'mtp') parts.push(tuning.spec.n === 'auto' ? 'MTP auto' : `MTP${tuning.spec.n}${tuning.spec.pMin ? ` p${tuning.spec.pMin}` : ''}`);
@@ -292,6 +294,9 @@ async function windowsRuntimePids(sparingImages = false) {
 
 // Linux : l'exécutable de chaque processus se lit dans /proc/<pid>/exe. ketch, lui aussi dans
 // runtime/, sert la recherche web des sessions pi ouvertes : on le laisse.
+// Une installation jetable (tests, essais dans /tmp) ne touche pas aux conteneurs : rien ne dit de quel Harn ils
+// viennent, et elle arrêtait celui du vrai Harn en pleine réponse (Paiton, 2026-12-22).
+const disposable = HOME.startsWith(os.tmpdir() + path.sep);
 async function linuxRuntimePids(sparingImages = false) {
   if (process.platform !== 'linux') return [];
   const root = DIRS.runtime + path.sep;
@@ -309,21 +314,22 @@ async function linuxRuntimePids(sparingImages = false) {
     // vLLM lancé dans un conteneur (Radiance) : son exécutable n'est pas dans runtime/, mais il
     // sert un modèle de notre catalogue sous son id. Resté seul, il tenait 29 Go de la carte
     // sans que Harn l'affiche.
-    if (argv0.endsWith('python3') || argv0.endsWith('vllm')) {
+    if (!disposable && (argv0.endsWith('python3') || argv0.endsWith('vllm'))) {
       const argv = (await readFile(`/proc/${entry}/cmdline`, 'utf8').catch(() => '')).split('\0');
-      const served = argv.find((a) => a.startsWith('--served-model-name='))?.split('=')[1];
+      // --served-model-name=<id> (Radiance) ou --served-model-name <id> qwen4 (Paiton).
+      const served = argv.find((a) => a.startsWith('--served-model-name='))?.split('=')[1] ?? argv[argv.indexOf('--served-model-name') + 1];
       if (argv.includes('serve') && served && modelById(served)) pids.push(Number(entry));
     }
   }
   return pids;
 }
 
-async function waitReady(url, timeoutMs, exited, logFile = engineLog('moteur')) {
+async function waitReady(url, timeoutMs, exited, logFile = engineLog('moteur'), announced = () => true) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (exited()) throw new Error(`Le moteur s’est arrêté pendant le chargement (voir data/logs/${path.basename(logFile)})`);
     // Avec la clé : la santé de la pile du Gemma Challenge passe par /v1/models, gardée par vLLM.
-    const ok = await fetch(url, { headers: engineHeaders() }).then((response) => response.ok).catch(() => false);
+    const ok = announced() && await fetch(url, { headers: engineHeaders() }).then((response) => response.ok).catch(() => false);
     if (ok) return;
     await new Promise((resolve) => setTimeout(resolve, 700));
   }
@@ -377,10 +383,25 @@ export function closeRelay(server) {
   });
 }
 
+// Le message d'un dossier de modèle absent : lien vers un disque pas monté, ou dossier perdu.
+function missingDir(dir, name) {
+  let target = null;
+  try { if (lstatSync(dir).isSymbolicLink()) target = path.resolve(path.dirname(dir), readlinkSync(dir)); } catch {}
+  return target
+    ? `${name} est sur un disque qui n’est pas monté (${target}) : l’utilisateur monte ce disque, puis réessaie`
+    : `Le dossier de ${name} est introuvable (${dir}) : réinstallez le modèle (vue Modèles)`;
+}
+
 // Lance le moteur d'un modèle. Seul un moteur du même modèle est remplacé : les autres restent
 // (placement.mjs a fait la place avant). alone : la carte pour lui seul (banc, premier démarrage).
 // seqs : les conversations d'un moteur qui les règle lui-même (Radiance natif), pour le combo.
-export async function startEngine({ modelId, command, args, cwd, health, endpoint, env = {}, label, socket = null, slots = 1, context = null, seqs = null }, { alone = false } = {}) {
+// readyLine : une ligne que le moteur écrit une fois vraiment prêt, attendue en plus de la santé
+// (Paiton : vLLM répond à /health avant la fin de la mise en route de l'image, qui le charge alors de
+// 1 à 8 requêtes ; un banc lancé dessus mesurait 226 tok/s en code au lieu de ~405).
+export async function startEngine({ modelId, command, args, cwd, health, endpoint, env = {}, label, socket = null, slots = 1, context = null, seqs = null, readyLine = null }, { alone = false } = {}) {
+  // Dossier du modèle absent (lien vers un disque secondaire pas monté) : spawn ne dirait que
+  // « ENOENT ». Vérifié avant de décharger quoi que ce soit.
+  if (cwd && !existsSync(cwd)) throw Object.assign(new Error(missingDir(cwd, label ?? modelId)), { status: 503, code: 'missing-disk' });
   if (alone) await stopEngine();
   else await stopEngine(modelId);
   const slot = slotOf(modelId);
@@ -404,7 +425,11 @@ export async function startEngine({ modelId, command, args, cwd, health, endpoin
   process_.stderr.pipe(log, { end: false });
   // La fin du journal, pour dire pourquoi un chargement a échoué.
   let tail = '';
-  const keep = (chunk) => { tail = (tail + chunk).slice(-16_384); };
+  let announced = !readyLine;
+  const keep = (chunk) => {
+    tail = (tail + chunk).slice(-16_384);
+    if (!announced && readyLine.test(tail)) announced = true;
+  };
   process_.stdout.on('data', keep);
   process_.stderr.on('data', keep);
   // Exécutable absent ou bloqué (antivirus, fichier supprimé) : pas d'« exit », seulement « error ».
@@ -427,7 +452,7 @@ export async function startEngine({ modelId, command, args, cwd, health, endpoin
   });
 
   try {
-    await waitReady(health, 900_000, () => exited, logFile);
+    await waitReady(health, 900_000, () => exited, logFile, () => announced);
   } catch (error) {
     await killTree(process_.pid);
     await stopRelay(slot);

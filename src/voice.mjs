@@ -1,9 +1,9 @@
 import { execFile, spawn } from 'node:child_process';
-import { createWriteStream, existsSync } from 'node:fs';
+import { createWriteStream, existsSync, lstatSync, realpathSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { activate } from './activation.mjs';
-import { comboMember, comboRefusal, comboVoice } from './combo-state.mjs';
+import { comboMakeWay, comboMember, comboVoice } from './combo-state.mjs';
 import { killTree, loadedModels, spareRuntime, stopEngine } from './engine.mjs';
 import { releaseGpu, withGpu } from './gpu-queue.mjs';
 import { sampleGpu } from './hardware.mjs';
@@ -12,6 +12,7 @@ import { DIRS, PORTS } from './paths.mjs';
 import { peersWithVoice, peerWithVoice } from './peers.mjs';
 import { downloadVoiceWeights, installVoiceContainer, installVoiceEngine, VOICE_CONTAINER_ASSETS } from './runtimes.mjs';
 import { bus, getState, update } from './state.mjs';
+import { placeUnit, removeUnit } from './storage.mjs';
 import { describeVoiceModel as describeAnywhere, inspectVoiceRepo, VOICE_MODELS } from './voice-models.mjs';
 
 // La voix des agents : un modèle de voix (voice-models.mjs) servi par vLLM-Omni, à côté du modèle
@@ -133,7 +134,8 @@ export async function addVoiceModel(url) {
 
 let engineInstall = null;
 const installs = new Map();
-export function installVoiceModel(id) {
+// storage : l'emplacement de ses poids (storage.mjs), pour un modèle pas encore sur le disque.
+export function installVoiceModel(id, { storage = null } = {}) {
   const model = voiceModelById(id);
   if (!model) return Promise.reject(failure(404, 'Modèle de voix inconnu'));
   if (!voiceHere()) return Promise.reject(failure(409, `${NO_VOICE_HERE} : installez ce modèle sur une autre machine Harn reliée à celle-ci, elle le prêtera`));
@@ -150,6 +152,7 @@ export function installVoiceModel(id) {
         engineInstall ??= (containerHere() ? installVoiceContainer(onLog) : installVoiceEngine(onLog)).finally(() => { engineInstall = null; });
         const runtime = await engineInstall;
         patchModel(id, { detail: 'Poids du modèle' });
+        await placeUnit(`voice/${id}`, storage);
         const dest = path.join(modelsDir, id);
         await downloadVoiceWeights({ repo: model.repo, revision: model.revision, dest, venv: runtime.venv, image: runtime.image ?? null }, onLog);
         patchModel(id, { installing: false, detail: null, error: null, path: dest, revision: model.revision ?? null, installedAt: new Date().toISOString() });
@@ -172,7 +175,7 @@ export async function deleteVoiceModel(id) {
   if (running === id) await stopVoice();
   const where = entryOf(id).path;
   // Seulement sous models/voice ou le dossier du moteur (le Voxtral d'avant, runtime/voxtral/models).
-  if (where && [modelsDir, engine()?.dir].filter(Boolean).some((root) => where.startsWith(root + path.sep))) await rm(where, { recursive: true, force: true });
+  if (where && [modelsDir, engine()?.dir].filter(Boolean).some((root) => where.startsWith(root + path.sep))) await removeUnit(where);
   update((s) => {
     if (s.voice?.models) delete s.voice.models[id];
     if (model.custom) s.voice.added = (s.voice.added ?? []).filter((x) => x.id !== id);
@@ -291,8 +294,8 @@ export async function startVoice({ here = false, model = null } = {}) {
     return;
   }
   if (!installedHere(id)) throw failure(409, `${voiceModelById(id)?.name ?? id} n’est pas installé ici`);
-  // Le combo a sa voix : une autre la chasserait.
-  if (comboVoice() && comboVoice() !== id) throw comboRefusal(`la voix ${voiceModelById(id)?.name ?? id}`);
+  // Le combo a sa voix : une autre la chasserait, s'il sert encore.
+  if (comboVoice() && comboVoice() !== id) await comboMakeWay(`la voix ${voiceModelById(id)?.name ?? id}`);
   const ready = () => child && running === id && runningCompact === Boolean(compactFor(id)) && voiceState().status === 'ready';
   if (ready()) { touch(); return; }
   // Un démarrage en cours (d'un autre modèle peut-être) se termine d'abord.
@@ -357,7 +360,7 @@ async function launch(id) {
     if (rocm) {
       // Le conteneur (src/assets/radiance-omni/serve.sh) : le modèle et la configuration montés en
       // lecture seule, les caches de compilation gardés d'un démarrage à l'autre.
-      const env = { IMAGE: runtime.image, PORT: String(PORTS.voice), MODEL_DIR: entryOf(id).path, CONFIG: config, SERVED: id, CACHE_DIR: path.join(runtime.dir, 'cache') };
+      const env = { IMAGE: runtime.image, PORT: String(PORTS.voice), MODEL_DIR: realpathSync(entryOf(id).path), CONFIG: config, SERVED: id, CACHE_DIR: path.join(runtime.dir, 'cache') };
       log.write(`# ${new Date().toISOString()}\n# radiance-omni ${JSON.stringify(env)}\n\n`);
       proc = spawn('bash', [path.join(VOICE_CONTAINER_ASSETS, 'serve.sh')], { cwd: runtime.dir, env: { ...process.env, ...env }, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     } else {
@@ -578,7 +581,9 @@ export function resetVoiceState() {
     s.voice = { ...s.voice, status: 'stopped', running: null };
     for (const [id, entry] of Object.entries(s.voice.models ?? {})) {
       if (entry.installing) s.voice.models[id] = { ...entry, installing: false, detail: null };
-      if (entry.installedAt && !existsSync(entry.path ?? '')) delete s.voice.models[id];
+      // Un lien vers un disque pas monté (storage.mjs) : le modèle est toujours là, son disque manque.
+      const onAbsentDisk = Boolean(entry.path && lstatSync(entry.path, { throwIfNoEntry: false })?.isSymbolicLink());
+      if (entry.installedAt && !existsSync(entry.path ?? '') && !onAbsentDisk) delete s.voice.models[id];
     }
   });
 }

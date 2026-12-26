@@ -2,11 +2,11 @@ import path from 'node:path';
 import { readFile, writeFile } from 'node:fs/promises';
 import { activationsSettled } from './activation.mjs';
 import { modelById, ownLauncher } from './catalog.mjs';
-import { comboOf, comboRefusal } from './combo-state.mjs';
+import { comboMakeWay } from './combo-state.mjs';
 import { describe, startEngine, stopOthers } from './engine.mjs';
 import { alternates, engineSheet, ensureEngine, recordBuildFailure } from './engines.mjs';
 import { withGpu } from './gpu-queue.mjs';
-import { dflashEligible, gpuProfile, mtpPlan } from './levers.mjs';
+import { dflashEligible, dflashMiB, gpuProfile, mtpPlan } from './levers.mjs';
 import { HYPERQWEN_ARMS, INK2_ARMS, STRATA_INKLING_ARMS, radianceArmsOf, freeVram, loadWithHeadroom, recipeFor, runtimeKind, startingTuning } from './loading.mjs';
 import { writeMachineFacts } from './machine-doc.mjs';
 import { downloadFile } from './model-files.mjs';
@@ -19,9 +19,6 @@ import { HEADROOM_MIN_MIB, NOISE, headroomMinFor, USAGE_WEIGHTS, isBetter, measu
 
 // Le banc : une variable à la fois, le plus rapide gagne.
 const sameTuning = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-// DFlash2 : brouillon Q4_K_M et ses tampons. Mesuré sur RTX 3090 (b11430, 124k) : ~0,9 Gio ;
-// on garde un peu de marge. La VRAM réelle est revérifiée après chargement.
-const DFLASH_MIB = 1200;
 // DSpark (Inkling 2 Mini) : brouillon Q8_0 de 0,4 à 0,5 Go, ses tampons et son état récurrent.
 // Son contexte a son propre tampon de calcul, qui suit ubatch × contexte comme celui du modèle :
 // RTX 3090, Inkling UD-Q4_K_M, ub 512 : cudaMalloc refusé à 100k q8_0 avec 900 réservés ; à 100k
@@ -67,7 +64,7 @@ export function dsparkStart(model, best) {
 }
 export async function tuneModel(modelId, options = {}) {
   // Le banc veut la carte pour le modèle mesuré seul : pas pendant un combo.
-  if (comboOf()) throw comboRefusal('le banc');
+  await comboMakeWay('le banc');
   return withGpu(modelId, async () => {
     const result = await tuneModelInner(modelId, options);
     // La vitesse et le contexte mesurés changent la note globale : le plan est recalculé. Un banc
@@ -189,6 +186,12 @@ async function tuneModelInner(modelId, { startFrom = null, engine = null, onProg
     if (only.error) throw new Error(only.error);
     return finish(model, results, only);
   }
+  // Paiton : les réglages de sortie de son image, mesurés sur toutes les charges.
+  if (model.engine === 'paiton') {
+    const only = await trial('Paiton', initial.tuning);
+    if (only.error) throw new Error(only.error);
+    return finish(model, results, only);
+  }
   // Le moteur sur mesure d'Inkling : sans spéculation, puis avec son drafter MTP (blocs de 8, repli
   // automatique quand il ne paie pas). Le meilleur des deux à 128k.
   if (model.engine === 'ink2') {
@@ -284,12 +287,14 @@ async function tuneModelInner(modelId, { startFrom = null, engine = null, onProg
     if (flipped) best = better(await trial('Spéculation n-gramme', { ...best.tuning, spec: flipped }), best);
   }
 
-  const dflashContext = gpu ? roomFor(model, best, DFLASH_MIB) : null;
+  const dflashContext = gpu ? roomFor(model, best, dflashMiB(model)) : null;
   if (dflashContext && dflashEligible(model, profile, best.headroomMiB + (best.tuning.context - dflashContext) * model.kvBytesPerToken[best.tuning.kv] / 2 ** 20)) {
     onProgress('DFlash2 · téléchargement du brouillon');
     try {
       await downloadFile(model, model.dflash);
-      best = better(await trial('DFlash2', { ...best.tuning, context: dflashContext, spec: { type: 'dflash', n: 5 } }), best);
+      const start = { ...best.tuning, context: dflashContext };
+      // Un brouillon livré avec le modèle : aussi plus profond (Meta conseille 15 pour Muse Glimmer 1.5).
+      for (const n of model.dflash.bundled ? [7, 15] : [5]) best = better(await trial('DFlash2', { ...start, spec: { type: 'dflash', n } }), best);
     } catch (error) {
       results.push({ id: 'dflash', stage: 'DFlash2', label: 'brouillon indisponible', error: error.message, ok: false });
     }

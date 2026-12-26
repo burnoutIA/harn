@@ -1,0 +1,201 @@
+From 8af7bc351afde8dbb7ac97524066965882f04b4c Mon Sep 17 00:00:00 2001
+From: Spizzerp <spizzerp@noreply.codeberg.org>
+Date: Sun, 20 Dec 2026 20:13:18 +0100
+Subject: [PATCH 5/6] museglimmer: read a channel header that names no
+ recipient
+
+A fine-tune trained on answers written as '<|start|>assistant<|message|>...'
+(OBLITERATUS's Muse-Glimmer-1.5-30B-OBLITERATED) leaves out the 'to=user' the
+released model writes, and writes a call as
+'<|start|>assistant<|message|>NAME<|message|><atem:function_calls>' or with the
+section straight after the header. The whole reply was read as reasoning and no
+call was found. Such a header is now the user channel, or the tool's where the
+request has tools and the body starts with 'NAME<|message|>' or the section.
+The released model's headers read as before.
+---
+ core/text/chatparse.cpp  | 63 ++++++++++++++++++++++++++++++++++++----
+ tests/chatparse_test.cpp | 55 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 113 insertions(+), 5 deletions(-)
+
+diff --git a/core/text/chatparse.cpp b/core/text/chatparse.cpp
+index 7e7985f1..3b925319 100644
+--- a/core/text/chatparse.cpp
++++ b/core/text/chatparse.cpp
+@@ -4522,7 +4522,7 @@ struct ReplyStream::Impl {
+      * Returns 1 on complete match (`*end` past `<|message|>`, `*recip` = `<NAME>`),
+      * 0 on a valid partial prefix reaching `s.size()`, -1 on mismatch. */
+     static int match_muse_header(std::string_view s, size_t pos, bool with_prefix, bool allow_any,
+-                                 size_t* end, std::string_view* recip) {
++                                 size_t* end, std::string_view* recip, bool final_feed = false) {
+         static constexpr std::string_view kEom   = "<|eom|>";
+         static constexpr std::string_view kStart = "<|start|>assistant";
+         static constexpr std::string_view kTo    = "to=";
+@@ -4539,6 +4539,9 @@ struct ReplyStream::Impl {
+         };
+ 
+         size_t k = pos;
++        /* Whether `<|start|>assistant` stands before the header: in the prompt for the reply's
++         * first header, read here for a later one. */
++        bool had_start = !with_prefix;
+         if (with_prefix) {
+             const int e = lit(k, kEom);
+             if (e == 0) return 0;
+@@ -4546,6 +4549,7 @@ struct ReplyStream::Impl {
+             const int st_r = lit(k, kStart);
+             if (st_r == 0) return 0;
+             if (!had_eom && st_r < 0) return -1;
++            had_start = (st_r == 1);
+             size_t ws_n = 0;
+             while (k < s.size() && is_ws((unsigned char)s[k])) {
+                 if (++ws_n > kMaxHeaderWs) return -1;
+@@ -4554,7 +4558,56 @@ struct ReplyStream::Impl {
+             if (k == s.size()) return 0;
+         }
+         const int t = lit(k, kTo);
+-        if (t <= 0) return t;
++        if (t == 0) return 0;
++        if (t < 0) {
++            /* A header that names no recipient, `<|start|>assistant<|message|>`. The released
++             * model always names one; a fine-tune trained on answers without it (OBLITERATUS's
++             * Muse-Glimmer-1.5-30B-OBLITERATED) writes its answer this way, and a call as
++             * `<|start|>assistant<|message|>NAME<|message|><atem:function_calls>` or with the
++             * section straight after the header. Read as the user channel, or as the tool's
++             * where the request has tools and the body starts with `NAME<|message|>` or with the
++             * section. `final_feed`: nothing follows `s`, so a name that runs to its end is the
++             * answer's first word. */
++            static constexpr std::string_view kSection = "<atem:function_calls>";
++            static constexpr std::string_view kUser = "user";
++            static constexpr std::string_view kCall = "atem";
++            if (!had_start) return -1;
++            size_t b = k;
++            const int m0 = lit(b, kMsg);
++            if (m0 <= 0) return m0;
++            if (allow_any) {
++                if (b == s.size()) {
++                    if (!final_feed) return 0;
++                } else if (muse_name_byte((unsigned char)s[b])) {
++                    size_t n = b;
++                    while (n < s.size() && n - b < kMaxRecip && muse_name_byte((unsigned char)s[n])) ++n;
++                    if (n == s.size()) {
++                        if (!final_feed) return 0;
++                    } else {
++                        size_t a = n;
++                        const int m1 = lit(a, kMsg);
++                        if (m1 == 0 && !final_feed) return 0;
++                        if (m1 == 1) {
++                            if (end) *end = a;
++                            if (recip) *recip = s.substr(b, n - b);
++                            return 1;
++                        }
++                    }
++                } else if (s[b] == '<') {
++                    size_t a = b;
++                    const int c = lit(a, kSection);
++                    if (c == 0 && !final_feed) return 0;
++                    if (c == 1) {
++                        if (end) *end = b;
++                        if (recip) *recip = kCall;
++                        return 1;
++                    }
++                }
++            }
++            if (end) *end = b;
++            if (recip) *recip = kUser;
++            return 1;
++        }
+         const size_t name_start = k;
+         while (k < s.size() && muse_name_byte((unsigned char)s[k])) {
+             if (k - name_start >= kMaxRecip) return -1;
+@@ -4672,7 +4725,7 @@ struct ReplyStream::Impl {
+                 size_t end = 0;
+                 std::string_view recip;
+                 const int r = match_muse_header(sv, 0, /*with_prefix=*/false, P.calls,
+-                                                &end, &recip);
++                                                &end, &recip, final_feed);
+                 if (r == 1) {
+                     muse_set_channel(recip);
+                     muse_pos += end;
+@@ -4705,7 +4758,7 @@ struct ReplyStream::Impl {
+                     size_t end = 0;
+                     std::string_view recip;
+                     const int r = match_muse_header(sv, q, /*with_prefix=*/true, P.calls,
+-                                                    &end, &recip);
++                                                    &end, &recip, final_feed);
+                     if (r == 1) {
+                         emit(sv.data(), q);
+                         muse_set_channel(recip);
+@@ -4765,7 +4818,7 @@ struct ReplyStream::Impl {
+                 size_t end = 0;
+                 std::string_view recip;
+                 const int r = match_muse_header(sv, q, /*with_prefix=*/true, P.calls,
+-                                                &end, &recip);
++                                                &end, &recip, final_feed);
+                 if (r == 1) { ch = q; ch_end = end; ch_recip = recip; break; }
+                 if (r == 0 && partial_ch == sv.size()) partial_ch = q;
+             }
+diff --git a/tests/chatparse_test.cpp b/tests/chatparse_test.cpp
+index c867c0e3..f83feb96 100644
+--- a/tests/chatparse_test.cpp
++++ b/tests/chatparse_test.cpp
+@@ -3479,6 +3479,61 @@ TEST(a_muse_reply_that_reasons_first_reads_as_before) {
+     }
+ }
+ 
++/* A fine-tune trained on answers whose header names no recipient (OBLITERATUS's
++ * Muse-Glimmer-1.5-30B-OBLITERATED writes `<|start|>assistant<|message|>`): the header is still
++ * framing and what follows is the answer, one-shot or streamed at any cut. */
++TEST(a_muse_header_that_names_no_recipient_is_the_user_channel) {
++    for (bool tools : { false, true }) {
++        const auto rp = muse_parser(tools);
++        muse_reads(rp, " to=self<|message|>17*20=340, +51.<|eom|><|start|>assistant<|message|>391<|eot|>",
++                   "391", "17*20=340, +51.");
++        muse_reads(rp, " to=self<|message|>r<|eom|><|start|>assistant<|message|>Hello there, friend.",
++                   "Hello there, friend.", "r");
++        muse_reads(rp, " to=self<|message|>r<|eom|><|start|>assistant<|message|>", "", "r");
++        /* Two answer messages in a row: the second header is framing too. */
++        muse_reads(rp, " to=self<|message|>r<|eom|><|start|>assistant<|message|>One.<|eom|><|start|>assistant<|message|>Two.",
++                   "One.Two.", "r");
++        /* Without `<|start|>assistant` before it, `<|message|>` is text. */
++        muse_reads(rp, " to=user<|message|>a <|message|> b", "a <|message|> b");
++        /* The released model's headers read as before. */
++        muse_reads(rp, " to=self<|message|>r<|eom|><|start|>assistant to=user<|message|>x", "x", "r");
++    }
++}
++
++/* The same fine-tune's calls: the tool's name after the bare header, or the section straight
++ * after it, with or without a line of commentary first. */
++TEST(a_muse_call_under_a_header_that_names_no_recipient_is_a_call) {
++    const auto rp = muse_parser(true);
++    REQUIRE(rp);
++    const std::string call =
++        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
++        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
++        "</atem:function_calls>";
++    struct Case { std::string reply, content, reasoning; size_t calls; };
++    const Case cases[] = {
++        { " to=self<|message|>Need read.<|eom|><|start|>assistant<|message|>read<|message|>" + call,
++          "", "Need read.", 1 },
++        { " to=self<|message|>Need read.<|eom|><|start|>assistant<|message|>" + call, "", "Need read.", 1 },
++        { " to=self<|message|>Need read.<|eom|><|start|>assistant<|message|>I'll read the file."
++          "<|eom|><|start|>assistant<|message|>read<|message|>" + call,
++          "I'll read the file.", "Need read.", 1 },
++        { " to=self<|message|>Both.<|eom|><|start|>assistant<|message|>read<|message|>" + call +
++          "<|eom|><|start|>assistant<|message|>read<|message|>" + call + "<|eot|>",
++          "", "Both.", 2 },
++    };
++    for (const Case& c : cases) {
++        const ReplyMessage m = reply_parse(*rp, c.reply);
++        CHECK_EQ(m.content, c.content);
++        CHECK_EQ(m.reasoning, c.reasoning);
++        REQUIRE_EQ(m.calls.size(), c.calls);
++        CHECK_EQ(m.calls[0].name, std::string("read"));
++        CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"a.txt\"}"));
++        const std::string e = stream_all(*rp, c.reply);
++        CHECK(e.empty());
++        if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
++    }
++}
++
+ /* A tool call after reasoning is handed off exactly as before: the channel header is framing, the
+  * call is a call, and the content is empty. */
+ TEST(a_muse_tool_call_after_reasoning_is_unchanged) {
