@@ -22,10 +22,10 @@ const COMPUTE_MIB = 1024;
 const WAIT_MS = 15 * 60_000;
 
 // Radiance natif ne prend que ce que demandent ses conversations (max-num-seqs × max-model-len) : réduit
-// à une seule (seqs: 1, le combo), il laisse sa place à un autre (la voix, combo.mjs).
+// à une seule (seqs: 1, le combo) ou à ce que sa fiche prévoit dans un combo (combo.seqs), il laisse sa place à un autre (la voix, combo.mjs).
 // Sauf les versions à part (radianceBuild) : les experts de NemoChonk prennent toute la place qu'on leur laisse,
 // et Muse Glimmer (~23 Gio avec une conversation) n'a pas été mesuré à côté d'un autre.
-export const sharesCard = (model, tuning = {}) => model.engine === 'radiance-native' && !model.radianceBuild && tuning.seqs === 1;
+export const sharesCard = (model, tuning = {}) => model.engine === 'radiance-native' && !model.radianceBuild && (tuning.seqs === 1 || (tuning.seqs > 1 && tuning.seqs === model.combo?.seqs));
 export const exclusive = (model, tuning = {}) => (ownLauncher(model) && !sharesCard(model, tuning)) || layersOf(tuning) === 'auto' || tuning.backend === 'cpu';
 const tuningOf = (modelId) => getState().profiles?.[modelId]?.tuning ?? {};
 

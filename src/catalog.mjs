@@ -471,7 +471,8 @@ export const MODELS = [
     // Dans un combo, 13,1 Gio au lieu de 22 : les experts les moins demandés passent en RAM (6,4 Gio sur 15,2
     // restent sur la carte). Avec Qwen3-TTS 1.7B (8 000 Mio), 21 Gio en tout. R9700, 2026-12-19, température 1 :
     // code 197-328 tok/s (280-334 tout sur la carte), prose 157-196, prompt de 19k lu à ~6 200 tok/s (9 500).
-    combo: { context: 131072, cardMiB: 13_400 },
+    // seqs : deux conversations (un agent et celui qui parle pour lui), 1 400 Mio de cache pour la seconde.
+    combo: { context: 131072, cardMiB: 14_800, seqs: 2 },
     kvBytesPerToken: { i8: 10_957 },
     quality: 124,
     paramsB: 35,

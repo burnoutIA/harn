@@ -46,12 +46,12 @@ function benchTuning(model) {
   const saved = getState().profiles[model.id]?.tuning;
   return saved?.backend || (model.engine === 'radiance-native' && saved) ? saved : startingTuning(model, getState().hardware);
 }
-// Dans un combo, Radiance natif ne sert qu'une conversation (sharesCard) : il laisse le reste de la carte.
+// Dans un combo, Radiance natif ne sert qu'une conversation, ou celles que sa fiche prévoit (combo.seqs) : il laisse le reste de la carte.
 // Une fiche peut y borner sa place (combo.cardMiB) : le reste de ses experts va en RAM.
 const comboTuning = (model) => {
   const tuning = benchTuning(model);
   if (model.engine !== 'radiance-native') return tuning;
-  return { ...tuning, seqs: 1, ...(model.combo ? { cardMiB: model.combo.cardMiB, context: Math.min(tuning.context, model.combo.context) } : {}) };
+  return { ...tuning, seqs: model.combo?.seqs ?? 1, ...(model.combo ? { cardMiB: model.combo.cardMiB, context: Math.min(tuning.context, model.combo.context) } : {}) };
 };
 
 // Le cache réellement chargé (argument --cache-type-k).

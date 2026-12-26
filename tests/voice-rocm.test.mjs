@@ -62,16 +62,17 @@ test('Qwen4 sous Radiance : la table n-gram reste en RAM, la place d’une voix 
   assert.ok(need + 8000 + 1536 < 32_624);
 });
 
-test('Qwen4 dans un combo : 21 Gio avec la voix, des experts en RAM, mesuré sur ce qui est libre', () => {
+test('Qwen4 dans un combo : deux conversations, 22,3 Gio avec la voix, des experts en RAM, mesuré sur ce qui est libre', () => {
   const qwen4 = modelById('qwen4-35b-a3b-radiance');
-  const tuning = { ...RADIANCE_QWEN4_ARMS.copies, seqs: 1, ...qwen4.combo };
-  assert.equal(needMiB(qwen4, tuning), 13_400);
-  assert.ok(needMiB(qwen4, tuning) + describeVoiceModel(qwen, { rocm: true }).needMiB <= 21 * 1024);
+  const tuning = { ...RADIANCE_QWEN4_ARMS.copies, ...qwen4.combo };
+  assert.equal(needMiB(qwen4, tuning), 14_800);
+  assert.ok(!exclusive(qwen4, tuning));
+  assert.ok(needMiB(qwen4, tuning) + describeVoiceModel(qwen, { rocm: true }).needMiB <= 23 * 1024);
   update((s) => { s.runtimes['radiance-native'] = { exe: '/r/bin/radiance', home: '/r/home', dir: path.join(DIRS.runtime, 'radiance-native') }; });
   const yaml = (extra) => readFileSync(recipeFor(qwen4, { ...tuning, ...extra }).args[1], 'utf8');
   // La voix a déjà pris ses 8 000 Mio : Radiance laisse libre tout ce qui dépasse sa part.
   const beside = yaml({ freeMiB: 24_500 });
-  for (const line of ['gpu-headroom-mib: 11100', 'placement: expert_tiered', 'host-pool-mib: 14000', 'max-num-seqs: 1', 'max-model-len: 131072']) assert.ok(beside.includes(line), line);
+  for (const line of ['gpu-headroom-mib: 9700', 'placement: expert_tiered', 'host-pool-mib: 14000', 'max-num-seqs: 2', 'max-model-len: 131072']) assert.ok(beside.includes(line), line);
   // Seul, rien ne change : toute la carte, quatre conversations.
   const alone = readFileSync(recipeFor(qwen4, RADIANCE_QWEN4_ARMS.copies).args[1], 'utf8');
   assert.ok(alone.includes('gpu-headroom-mib: 1536') && alone.includes('max-num-seqs: 4') && !alone.includes('expert_tiered'));
