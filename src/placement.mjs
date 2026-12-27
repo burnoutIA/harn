@@ -26,7 +26,8 @@ const WAIT_MS = 15 * 60_000;
 // Sauf les versions à part (radianceBuild) : les experts de NemoChonk prennent toute la place qu'on leur laisse,
 // et Muse Glimmer (~23 Gio avec une conversation) n'a pas été mesuré à côté d'un autre.
 export const sharesCard = (model, tuning = {}) => model.engine === 'radiance-native' && !model.radianceBuild && (tuning.seqs === 1 || (tuning.seqs > 1 && tuning.seqs === model.combo?.seqs));
-export const exclusive = (model, tuning = {}) => (ownLauncher(model) && !sharesCard(model, tuning)) || layersOf(tuning) === 'auto' || tuning.backend === 'cpu';
+// estime : posé par combo.mjs pour un seul lancement, demandé avec « estimation: true » (estimation.mjs, lancement).
+export const exclusive = (model, tuning = {}) => tuning.estime !== true && ((ownLauncher(model) && !sharesCard(model, tuning)) || layersOf(tuning) === 'auto' || tuning.backend === 'cpu');
 const tuningOf = (modelId) => getState().profiles?.[modelId]?.tuning ?? {};
 
 // Ce que le modèle prendra sur la carte avec ce réglage, en Mio. Chaque session (slots) a son
@@ -114,7 +115,7 @@ export function placeAndLoad(model, tuning) {
     const freeMore = async () => Boolean(await evictOne(model.id));
     const loaded = await loadWithHeadroom(model, wanted, { alone: exclusive(model, wanted), freeMore });
     const after = await freeVram();
-    if (before !== null && after !== null && before > after && !exclusive(model, loaded.tuning)) {
+    if (before !== null && after !== null && before > after && !exclusive(model, loaded.tuning) && !loaded.tuning.estime) {
       update((s) => { (s.profiles[model.id] ??= {}).vram = { mib: before - after, context: loaded.tuning.context ?? null, kv: loaded.tuning.kv ?? null, slots: loaded.tuning.slots ?? 1, at: new Date().toISOString() }; });
     }
     if (slots > 1) bus.emit('toast', `${model.name ?? model.id} sert maintenant ${slots} sessions en même temps (${Math.round((loaded.tuning.context ?? 0) / 1024)}k de contexte chacune)`);

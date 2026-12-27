@@ -79,7 +79,7 @@ function parse(buffer) {
   }
   offsets.sort((a, b) => a[0] - b[0]);
   const tensorBytes = Object.fromEntries(offsets.slice(0, -1).map(([at, name], i) => [name, offsets[i + 1][0] - at]));
-  return { version, tensors, meta, tensorBytes };
+  return { version, tensors, meta, tensorBytes, lastTensor: offsets.at(-1)?.[1] ?? null };
 }
 
 export async function readGgufMetadata(url, headers = {}) {

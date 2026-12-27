@@ -264,6 +264,67 @@ test('combo inactif : il cède la carte au modèle qui la demande, sans attendre
   await stopEngine();
 });
 
+test('LFM3, dont le moteur se réserve la carte : à côté de la voix avec « estimation: true », et seulement avec', LIMIT, async () => {
+  const id = 'lfm3-1-7b-qad-lfm3';
+  const voice = 'qwen3-tts-1.7b-base';
+  const model = modelById(id);
+  const dir = path.join(DIRS.models, id);
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, model.files[0].name), ggufHeader());
+  const server = path.join(dir, 'serveur.cjs');
+  await writeFile(server, `const http = require('node:http'); const args = process.argv; const port = Number(args[args.indexOf('--port') + 1]);
+console.error('chargé : 13.90 Gio utilisés sur la carte (ctx 131072)');
+http.createServer((req, res) => { req.resume(); req.on('end', () => res.end('{}')); }).listen(port, '127.0.0.1');`);
+  // « python -I serveur.py » : un petit script qui retire -I et passe le reste à node.
+  const python = path.join(dir, 'python');
+  await writeFile(python, `#!/bin/sh\nshift\nexec "${process.execPath}" "$@"\n`);
+  await chmod(python, 0o755);
+  weights.set(id, 5000);
+  const saved = { backend: 'cuda12', context: 131072, kv: 'f16' };
+  update((s) => { s.models[id] = { installedAt: 'x' }; (s.profiles[id] ??= {}).tuning = saved; s.runtimes.lfm3 = { dir, python, server, engine: 'x' }; });
+  const ask = { models: [id, voice] };
+
+  await assert.rejects(comboRequest('start', ask), /se réserve toute la carte/);
+  await assert.rejects(comboRequest('plan', ask), /se réserve toute la carte/);
+  const { plan } = await comboRequest('plan', { ...ask, estimation: true });
+  assert.equal(plan.ok, true); assert.equal(plan.estimation.lancable, true);
+  assert.equal(plan.models[0].tuning, undefined, 'le réglage reste interne');
+
+  const { combo } = await comboRequest('start', { ...ask, estimation: true });
+  assert.equal(combo.status, 'ready');
+  assert.equal(getState().engines[id]?.status, 'ready');
+  assert.equal(voiceActivity().running, voice, 'la voix est restée');
+  const need = plan.models[0].needMiB;
+  await stopCombo();
+  // Rien de ce lancement ne reste : ni mesure, ni réglage, ni combo dans la liste, ni place de la voix comptée pour lui.
+  assert.deepEqual(getState().profiles[id].tuning, saved);
+  assert.equal(getState().profiles[id].vram, undefined);
+  assert.ok(!Object.keys(getState().comboSaved ?? {}).some((name) => name.includes(id)));
+  assert.equal((await comboRequest('plan', { ...ask, estimation: true })).plan.models[0].needMiB, need);
+  await assert.rejects(comboRequest('start', ask), /se réserve toute la carte/);
+  // Un moteur qui ne sait pas encore se limiter : le plan le dit, le lancement refuse, rien n'est chargé.
+  const other = { ...MODELS.find((m) => m.engine === 'paiton'), id: 'c-paiton', name: 'c-paiton', files: model.files };
+  MODELS.push(other);
+  await mkdir(path.join(DIRS.models, 'c-paiton'), { recursive: true });
+  await writeFile(path.join(DIRS.models, 'c-paiton', model.files[0].name), ggufHeader());
+  update((s) => { s.models['c-paiton'] = { installedAt: 'x' }; (s.profiles['c-paiton'] ??= {}).tuning = saved; });
+  const indicative = await comboRequest('plan', { models: ['c-paiton', voice], estimation: true });
+  assert.equal(indicative.plan.ok, true); assert.equal(indicative.plan.estimation.lancable, false);
+  await assert.rejects(comboRequest('start', { models: ['c-paiton', voice], estimation: true }), /se réserve toute la carte/);
+  assert.equal(voiceActivity().running, null);
+});
+
+// Un en-tête GGUF minuscule : un tenseur, et de quoi lire la forme du cache.
+function ggufHeader() {
+  const parts = []; const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); parts.push(b); }; const u64 = (n) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); parts.push(b); };
+  const str = (s) => { u64(Buffer.byteLength(s)); parts.push(Buffer.from(s)); };
+  const meta = { 'general.architecture': 'x', 'x.block_count': 8, 'x.attention.head_count_kv': 2, 'x.attention.key_length': 128 };
+  parts.push(Buffer.from('GGUF')); u32(3); u64(1); u64(Object.keys(meta).length);
+  for (const [key, v] of Object.entries(meta)) { str(key); if (typeof v === 'string') { u32(8); str(v); } else { u32(4); u32(v); } }
+  str('a.weight'); u32(1); u64(1); u32(0); u64(0);
+  return Buffer.concat(parts);
+}
+
 test('voix compacte : seulement pour le 1.7B de Qwen3-TTS, profil d’origine sinon', () => {
   const family = voiceFamilyById('qwen3-tts');
   assert.equal(family.compact({ size: '0b6' }), null);

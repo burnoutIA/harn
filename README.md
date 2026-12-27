@@ -160,6 +160,9 @@ déplacer se charge normalement. Épinglé (`"keep": true`, case « Épingler »
   `"minContext": 65536` (refusé en dessous) et `"keep": true` (épinglé). `POST /v1/combos/stop` arrête
   (`{"unload": false}` laisse les modèles chargés, sans réserve). `GET /v1/combos` lit l'état. Un
   refus (409) donne le plan, avec ce qui manque.
+- **`"estimation": true`** (dans `plan` et `start`, avec une voix) : au lieu de refuser d'emblée un moteur qui se
+  réserve la carte, Harn estime sa place d'après ses fichiers. Dans le plan, `estimation.lancable` dit si `start`
+  saura le charger avec la même option (LFM3 pour l'instant). Sans l'option, rien ne change.
 - **Sur une autre machine** : les mêmes noms suffixés (`swift15-q27-iq3s-mtp@pc2`,
   `qwen3-tts-1.7b-base@pc2`). La demande est relayée à cette machine, qui fait le plan sur sa
   carte. `stop` et `GET` prennent `{"machine": "pc2"}` (`?machine=pc2`). Un combo qui mélange deux

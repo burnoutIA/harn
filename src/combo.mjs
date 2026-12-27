@@ -1,3 +1,4 @@
+import { estimer, MOTEURS, ramPourModeles } from './estimation.mjs';
 import { activate } from './activation.mjs';
 import { modelById } from './catalog.mjs';
 import { comboOf, comboText, comboVoice, setComboYield } from './combo-state.mjs';
@@ -146,6 +147,51 @@ export async function planCombo(ids, { minContext = null } = {}) {
   return { ok, problem, budget, models };
 }
 
+// Le même plan, à la demande (« estimation: true ») : là où le calcul ci-dessus refuse sans calculer (un moteur
+// qui se réserve la carte) ou compte tous les experts sur la carte, estimation.mjs lit les fichiers du modèle.
+// lancable : startCombo saura le charger avec la même option (le moteur sait se limiter, MOTEURS.lancement) ; sinon
+// la réponse est indicative, et refus dit ce que startCombo répondra.
+export async function planEstime(ids, options = {}) {
+  let plan = null;
+  let refus = null;
+  try { plan = await planCombo(ids, options); } catch (error) { if (error.status !== 409) throw error; refus = error; }
+  if (plan?.ok) return { ...plan, estimation: { source: 'calcul', expertsEnRamMiB: 0, lancable: true } };
+  const giveUp = () => { if (refus) throw refus; return plan; };
+  const members = ids.map(member);
+  const text = members.find((m) => m.kind === 'text');
+  const voice = members.find((m) => m.kind === 'voice');
+  const described = voice && voiceHere() ? describeVoiceModel(voice.model, { rocm: containerHere() }) : null;
+  const voiceMiB = described?.compact?.needMiB ?? described?.needMiB;
+  const totalMiB = (await sampleGpu())?.totalMiB ?? getState().hardware?.primary?.vramMiB ?? 0;
+  if (!text || !voiceMiB || !totalMiB) return giveUp();
+  const floor = Math.max(FLOOR_CONTEXT, Number(options.minContext) || 0);
+  const bench = benchTuning(text.model);
+  const benchContext = bench.context ?? 0;
+  if (benchContext < floor) return giveUp();
+  const desktopMiB = Math.max(0, getState().vramBaselineMiB ?? 1024);
+  const availableMiB = totalMiB - desktopMiB - HEADROOM_MIN_MIB;
+  let found;
+  try {
+    found = await estimer(text.model, { placeMiB: availableMiB - voiceMiB, ramMiB: ramPourModeles(), contextMax: benchContext, floor });
+  } catch (error) {
+    console.warn(`[harn] ${text.id} : pas d’estimation (${error.message})`);
+    return giveUp();
+  }
+  const usedMiB = voiceMiB + (found.needMiB ?? 0);
+  const limite = found.ok ? MOTEURS[text.model.engine].lancement?.(found) : null;
+  // estime (placement.mjs, exclusive) : ce réglage-ci partage la carte, celui du banc reste exclusif.
+  const tuning = limite ? { ...bench, slots: undefined, context: found.context, ...limite, estime: true } : null;
+  const models = members.map((m) => (m === voice ? { id: m.id, kind: m.kind, name: m.name, needMiB: voiceMiB, compact: Boolean(described.compact) }
+    : { id: m.id, kind: m.kind, name: m.name, needMiB: found.needMiB ?? null, context: found.context ?? null, benchContext, kv: null, ...(tuning ? { tuning } : {}) }));
+  return {
+    ok: found.ok,
+    problem: found.ok ? null : `${text.name} ne tient pas à côté de ${voice.name} : ${found.raison ?? `il manque ${gb(found.manqueMiB)}, même à ${k(floor)}`}`,
+    budget: { totalMiB, desktopMiB, headroomMiB: HEADROOM_MIN_MIB, availableMiB, usedMiB, spareMiB: availableMiB - usedMiB },
+    models,
+    estimation: { source: found.source, expertsEnRamMiB: found.expertsEnRamMiB ?? 0, lancable: Boolean(tuning), ...(tuning ? {} : { refus: refus?.message ?? plan?.problem ?? null }) },
+  };
+}
+
 // La forme publique d'un plan : sans le réglage complet du moteur.
 const publicPlan = (plan) => ({ ...plan, models: plan.models.map(({ tuning, ...m }) => m) });
 
@@ -160,7 +206,7 @@ export function startCombo(ids, options = {}) {
   return starting;
 }
 
-async function run(ids, { minContext = null, keep = false } = {}) {
+async function run(ids, { minContext = null, keep = false, estimation = false } = {}) {
   const current = comboOf();
   if (current) {
     const same = current.models.length === ids?.length && current.models.every((m) => ids.includes(m.id));
@@ -168,8 +214,9 @@ async function run(ids, { minContext = null, keep = false } = {}) {
     throw failure(409, `Un combo tient déjà la carte (${current.models.map((m) => m.name).join(' + ')}) : arrêtez-le d’abord`);
   }
   if (busyWith()) throw failure(409, 'Harn mesure un modèle ou génère une image : réessayez dans quelques minutes');
-  const plan = await planCombo(ids, { minContext });
+  const plan = estimation ? await planEstime(ids, { minContext }) : await planCombo(ids, { minContext });
   if (!plan.ok) throw failure(409, plan.problem, { plan: publicPlan(plan) });
+  if (plan.estimation?.lancable === false) throw failure(409, plan.estimation.refus, { plan: publicPlan(plan) });
   const since = Date.now();
   update((s) => {
     s.combo = { status: 'starting', since, readyAt: null, error: null, keep: Boolean(keep), budget: plan.budget, models: plan.models.map((m) => ({ ...m })) };
@@ -206,8 +253,9 @@ async function run(ids, { minContext = null, keep = false } = {}) {
       for (const m of s.combo.models) if (m.kind === 'text') m.context = loadedContext(m.id) ?? m.context;
     });
     // Gardé dans la liste des combos de cette machine (combo-presets.mjs), avec ce qu'il a pris.
+    // Pas un combo estimé : appelé par son nom, il serait refusé.
     const name = comboName(ids);
-    update((s) => {
+    if (!plan.models.some((m) => m.tuning?.estime)) update((s) => {
       s.comboSaved ??= {};
       const text = s.combo.models.find((m) => m.kind === 'text');
       s.comboSaved[name] = { models: [...ids], at: new Date().toISOString(), minContext: minContext ?? null, context: text?.context ?? null, usedMiB: plan.budget.usedMiB, seconds: Math.round((Date.now() - since) / 1000) };
@@ -353,8 +401,9 @@ export async function comboRequest(action, body = {}, { hopped = false } = {}) {
     const where = whereOf(body?.models, hopped);
     const options = { minContext: body?.minContext ?? null, keep: keepOf(body) };
     if (!where.local) return remote(where.route, 'POST', `/combos/${action}`, { ...body, models: where.ids });
+    if (action === 'plan' && body?.estimation === true) return { plan: publicPlan(await planEstime(where.ids, options)) };
     if (action === 'plan') return { plan: publicPlan(await planCombo(where.ids, options)) };
-    return startCombo(where.ids, options);
+    return startCombo(where.ids, { ...options, estimation: body?.estimation === true });
   }
   const machine = body?.machine ? String(body.machine) : null;
   if (machine) {
